@@ -1,21 +1,149 @@
 'use strict';
-/**
- * 17.0.6 v9：小队云端加密中继通道（CloudLink 多通道并行版）
- *
- * 设计目标：不再依赖任何单一 NAT 穿透手段或单一公共 Broker。
- * - 房主与成员各自同时连接多条云端通道（不同公共 MQTT Broker、TCP 1883 与 WSS 8084 并行/回退），
- *   任意一条双方都可达的通道即可完成小队握手与通信；不再出现“房主连上 A、成员只连上 B”的失配。
- * - WebSocket（WSS）用 Node 内置 tls 自行实现 RFC6455 握手与二进制帧，支持 Node 14+，
- *   不依赖较新 Node 才有的全局 WebSocket。
- * - 应用层仍是原有 X25519 + HKDF + AES-256-GCM 端到端加密与 HMAC(code) 握手，Broker 只看到随机主题
- *   (sbx2/<sha256(room+code)[0..24]>/<peerId>) 与密文；多通道重复报文由协议原有防重放窗口自动去重。
- * - 断线自动重连并重新订阅；环境变量：SB_SQUAD_CLOUD=0 关闭；SB_SQUAD_CLOUD_BROKER=host:port 指定单 Broker。
- */
-const net = require('net');
-const tls = require('tls');
-const dns = require('dns');
-const crypto = require('crypto');
+// 17.0.6 · 自建 UDP 转发器。没有公共 MQTT、默认外部探测或成员内容日志。
+// 仅本地回环允许无密钥实验。远端部署需在每台星桥及转发器中配置相同的服务密钥。
+// 注册签名仅用于控制服务准入；房间协议另行校验、端到端加密。
+const crypto = require('node:crypto');
+const net = require('node:net');
+const tls = require('node:tls');
+const dns = require('node:dns');
+const dgram = require('node:dgram');
+const C = require('./squad-crypto');
+const S = require('./squad-state');
 
+const RELAY_EXPIRE_MS = 90000;
+const RELAY_FWD_MAX_CHARS = 1700;
+const REG_CLOCK_MS = 30000;
+const loopback = host => host === 'localhost' || /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host);
+
+function relayRegistration(room,id,secret = process.env.SB_SQUAD_RELAY_KEY || '') {
+  const j = {v:2,t:'reg',room,id,ts:Date.now(),nonce:S.genNonce()};
+  if (secret) j.tag = C.hmacTag(secret, JSON.stringify([room,id,j.ts,j.nonce]));
+  return j;
+}
+class RelayServer {
+  constructor(options = {}) {
+    this.port = options.port ?? 8788;
+    this.address = options.address || '127.0.0.1';
+    this.secret = options.secret ?? process.env.SB_SQUAD_RELAY_KEY ?? '';
+    this.maxPeers = options.maxPeers ?? 128;
+    this.maxPackets = options.maxPackets ?? 12000;
+    this.peers = new Map();
+    this.recent = new Map();
+    this.sock = null;
+    this.boundPort = 0;
+    this.fwdCount = 0;
+    this.rejected = 0;
+    this.bytesIn = 0;
+    this.bytesOut = 0;
+    this.peakPackets = 0;
+    this.packets = 0;
+    this.window = 0;
+    this.errors = 0;
+  }
+  async start() {
+    if (!loopback(this.address) && Buffer.byteLength(this.secret) < 32) {
+      throw new Error('外网中继需单独配置至少 32 字节的 SB_SQUAD_RELAY_KEY');
+    }
+    if (this.sock) return {port:this.boundPort};
+    return new Promise((resolve,reject)=>{
+      const sock = dgram.createSocket('udp4');
+      this.sock = sock;
+      sock.on('error',err=>{
+        this.errors++;
+        if (!this.boundPort) { this.stop(); reject(err); }
+      });
+      sock.on('message',(msg,src)=>{ if (!this.handle(msg,src)) this.rejected++; });
+      sock.bind(this.port,this.address,()=>{
+        this.boundPort = sock.address().port;
+        try { sock.setRecvBufferSize(4*1024*1024); } catch {}
+        this.timer = setInterval(()=>this.expire(),10000);
+        this.timer.unref();
+        resolve({port:this.boundPort});
+      });
+    });
+  }
+  expire() {
+    const now = Date.now();
+    for (const [k,p] of this.peers) if (now-p.at >= RELAY_EXPIRE_MS) this.peers.delete(k);
+    for (const [n,until] of this.recent) if (now > until) this.recent.delete(n);
+  }
+  handle(msg,src) {
+    this.bytesIn += msg.length;
+    const now = Date.now();
+    if (now - this.window >= 1000) { this.window = now; this.packets = 0; }
+    this.peakPackets = Math.max(this.peakPackets,++this.packets);
+    if (this.packets > this.maxPackets || msg.length > 1960) return false;
+    let j;
+    try { j = JSON.parse(msg.toString('utf8')); } catch { return false; }
+    if (!j || !/^SQ-[A-Z0-9]{4}$/.test(j.room)) return false;
+    if (j.v !== 2) {
+      // 不给旧版席位、订阅或转发权限，只返回升级提示。拒绝报文不放大请求。
+      if (j.t === 'reg' && S.isValidId(j.id)) {
+        const denial = Buffer.from(JSON.stringify({v:2,t:'rejected',code:'upgrade_required'}));
+        if (msg.length >= denial.length) this.send(denial,src);
+      }
+      return false;
+    }
+    const id = j.t === 'reg' ? j.id : j.from;
+    if (!S.isValidId(id)) return false;
+    const key = j.room+'|'+id;
+    if (j.t === 'reg') {
+      if (this.peers.size >= this.maxPeers && !this.peers.has(key)) return false;
+      if (!this.secret && !loopback(src.address)) return false;
+      if (!Number.isSafeInteger(j.ts) || Math.abs(now - j.ts) > REG_CLOCK_MS ||
+          typeof j.nonce !== 'string' || !/^[a-f0-9]{24}$/.test(j.nonce) ||
+          this.recent.has(j.nonce) || this.recent.size > this.maxPeers*80) return false;
+      if (this.secret && !C.tagEquals(j.tag,C.hmacTag(this.secret,JSON.stringify([j.room,id,j.ts,j.nonce])))) return false;
+      this.recent.set(j.nonce,j.ts+REG_CLOCK_MS);
+      this.peers.set(key,{port:src.port,address:src.address,at:now});
+      this.send(Buffer.from(JSON.stringify({v:2,t:'reg_ok',room:j.room,id})),src);
+      return true;
+    }
+    const source = this.peers.get(key);
+    if (j.t !== 'fwd' || !source || source.port !== src.port || source.address !== src.address ||
+        now - source.at >= RELAY_EXPIRE_MS || !S.isValidId(j.to) || id[0] === j.to[0] ||
+        typeof j.payload !== 'string' || j.payload.length > RELAY_FWD_MAX_CHARS) return false;
+    const target = this.peers.get(j.room+'|'+j.to);
+    if (!target || now - target.at >= RELAY_EXPIRE_MS) return false;
+    const data = C.b64uDecode(j.payload);
+    if (!data.length || data.length > C.MAX_DATAGRAM) return false;
+    let packet;
+    try { packet = JSON.parse(data.toString('utf8')); } catch { return false; }
+    if (!packet || !['d','p','a','rejected'].includes(packet.t) || (packet.v !== 2 && packet.t !== 'p') ||
+       packet.from !== id || packet.room !== j.room) return false;
+    this.fwdCount++;
+    this.send(data,target);
+    return true;
+  }
+  send(data,target) {
+    try {
+      this.sock.send(data,target.port,target.address,err=>{
+        if (err) this.errors++;
+        else this.bytesOut += data.length;
+      });
+    } catch { this.errors++; }
+  }
+  stats() {
+    return {peers:this.peers.size,maxPeers:this.maxPeers,maxPacketsPerSecond:this.maxPackets,
+      peakPacketsPerSecond:this.peakPackets,maxDatagram:C.MAX_DATAGRAM,bytesIn:this.bytesIn,bytesOut:this.bytesOut,
+      forwarded:this.fwdCount,rejected:this.rejected,errors:this.errors};
+  }
+  stop() {
+    clearInterval(this.timer);
+    try { this.sock?.close(); } catch {}
+    this.sock = null;
+    this.boundPort = 0;
+    this.peers.clear();
+    this.recent.clear();
+  }
+}
+
+// ===========================================================================
+// 以下移植自 17.0.6Beta v9：小队云端加密中继（CloudLink 多通道并行版）
+// - 房主与成员各自同时连接多条公共 MQTT 通道（TCP 1883 与 WSS 并行/回退），
+//   任意一条双方都可达的通道即可完成握手与通信；应用层仍是端到端加密。
+// - 环境变量：SB_SQUAD_CLOUD=0 关闭；SB_SQUAD_CLOUD_BROKER=host:port 指定单 Broker。
+// ===========================================================================
 const DEFAULT_BROKER = { host: 'broker.emqx.io', port: 1883 };
 const CLOUD_PAYLOAD_MAX = 4096;
 const PING_INTERVAL_MS = 20000;
@@ -629,13 +757,7 @@ class CloudLink {
     for (const l of this.lanes) { try { l.stop(); } catch (_) {} }
   }
 }
-
 module.exports = {
-  CloudLink,
-  brokerConfig,
-  cloudEndpoints,
-  cloudLanes,
-  cloudEnabledByEnv,
-  DEFAULT_BROKER,
-  CLOUD_PAYLOAD_MAX,
+  RelayServer, relayRegistration, RELAY_EXPIRE_MS, RELAY_FWD_MAX_CHARS, loopback,
+  CloudLink, brokerConfig, cloudEndpoints, cloudLanes, cloudEnabledByEnv, DEFAULT_BROKER, CLOUD_PAYLOAD_MAX,
 };

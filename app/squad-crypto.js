@@ -1,11 +1,11 @@
 'use strict';
 /*
- * StarBox 17.0.6Beta 小队 · 密码学 / 邀请码 / STUN / 分片
+ * StarBox 17.0.6 小队 · 密码学 / 邀请码 / STUN / 分片
  * ---------------------------------------------------------------------------
  * 零第三方依赖（Node 内置 crypto / dgram / zlib / os）：
- *   - X25519 密钥交换 → HKDF-SHA256(salt=roomId, info="starbox-squad-v1", 32)
- *   - AES-256-GCM，12B nonce = 4B 0 || 8B counter，AAD = "d|v1|"+room+"|"+from+"|"+n
- *   - 邀请码 SBX1- + base64url(JSON)
+ *   - X25519 密钥交换 → HKDF-SHA256(salt=epoch, info=方向及协议版本, 32)
+ *   - AES-256-GCM，12B nonce = 4B 0 || 8B counter，AAD = "d|v2|"+room+"|"+from+"|"+n
+ *   - 邀请码 SBX3- + 定长/变长二进制打包 + brotli/deflate + base64url（兼容旧 SBX3 JSON / SBX2Z- / SBX2-）
  *   - STUN RFC5389 Binding Request（只取公网映射地址，不传任何遥测）
  *   - 大消息 gzip + base64url + 分片（每片独立加密，数据报 ≤ 1200 字节）
  */
@@ -18,7 +18,7 @@ const { genNonce } = require('./squad-state');
 const MAX_DATAGRAM = 1200;
 const FRAG_THRESHOLD = 800;     // 明文 JSON 超过此字节数才分片（保证加密后的数据报 ≤ 1200B）
 const FRAG_DATA_CHARS = 740;    // 每片 base64url 文本长度（保证整包 ≤ 1200B）
-const MAX_FRAGMENTS = 32;
+const MAX_FRAGMENTS = 64; // 覆盖八名队员同时携带多层本地化位置和八条求援
 const FRAG_TTL_MS = 5000;
 
 // ---------------------------------------------------------------------------
@@ -65,13 +65,15 @@ function importPrivateKey(raw32) {
   return crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
 }
 
-/** X25519(priv, peerPub) → HKDF-SHA256(shared, salt=roomId, info="starbox-squad-v1", 32) */
-function deriveSessionKey(privRaw, peerPubRaw, roomId) {
+/** X25519(priv, peerPub) → HKDF-SHA256(shared, salt=epoch, info=方向及协议版本, 32) */
+function deriveSessionKey(privRaw, peerPubRaw, roomId, direction) {
   const shared = crypto.diffieHellman({
     privateKey: importPrivateKey(privRaw),
     publicKey: importPublicKey(peerPubRaw),
   });
-  const out = crypto.hkdfSync('sha256', shared, Buffer.from(String(roomId || ''), 'utf8'), Buffer.from('starbox-squad-v1', 'utf8'), 32);
+  if (!['uplink','downlink'].includes(direction)) throw new TypeError('missing link direction');
+  const out = crypto.hkdfSync('sha256', shared, Buffer.from(String(roomId || ''), 'utf8'),
+    Buffer.from('starbox-squad-v2/' + direction, 'utf8'), 32);
   return Buffer.from(out);
 }
 
@@ -104,7 +106,7 @@ function counterNonce(counter) {
   return nonce;
 }
 function packetAad(room, from, n) {
-  return Buffer.from('d|v1|' + room + '|' + from + '|' + n, 'utf8');
+  return Buffer.from('d|v2|' + room + '|' + from + '|' + n, 'utf8');
 }
 
 function encryptCt(key, counter, plaintextBuf, aad) {
@@ -164,7 +166,7 @@ function packMessages(key, room, from, startCounter, plainObj) {
     const n = String(counter);
     const aad = packetAad(room, from, n);
     const ct = encryptCt(key, counter, Buffer.from(JSON.stringify(part), 'utf8'), aad);
-    const packet = { v: 1, t: 'd', room, from, n, ct: b64u(ct) };
+    const packet = { v: 2, t: 'd', room, from, n, ct: b64u(ct) };
     if (wireSize(packet) > MAX_DATAGRAM) throw new Error('datagram exceeds 1200 bytes');
     packets.push(packet);
   }
@@ -174,7 +176,7 @@ function packMessages(key, room, from, startCounter, plainObj) {
 /** 解一个加密数据报，返回明文对象；失败返回 null（调用方决定丢弃）。 */
 function unpackPacket(key, packet) {
   try {
-    if (!packet || packet.v !== 1 || packet.t !== 'd') return null;
+    if (!packet || packet.v !== 2 || packet.t !== 'd') return null;
     if (!/^\d{1,16}$/.test(String(packet.n || ''))) return null;
     const n = String(packet.n);
     const aad = packetAad(packet.room, packet.from, n);
@@ -207,6 +209,7 @@ class FragReassembler {
     if (!/^[0-9a-f]{8}$/.test(sid) || !Number.isInteger(cnt) || cnt < 1 || cnt > MAX_FRAGMENTS) return null;
     if (!Number.isInteger(idx) || idx < 0 || idx >= cnt) return null;
     let b = this.buckets.get(sid);
+    if (typeof plain.data !== 'string' || plain.data.length > FRAG_DATA_CHARS || (!b && this.buckets.size >= 32)) return null;
     if (!b) { b = { cnt, parts: new Array(cnt).fill(null), have: 0, at: t }; this.buckets.set(sid, b); }
     if (b.cnt !== cnt) { this.buckets.delete(sid); return null; }
     if (b.parts[idx] === null) { b.parts[idx] = String(plain.data || ''); b.have += 1; }
@@ -215,7 +218,7 @@ class FragReassembler {
     this.buckets.delete(sid);
     try {
       const b64 = b.parts.join('');
-      const json = zlib.gunzipSync(b64uDecode(b64)).toString('utf8');
+      const json = zlib.gunzipSync(b64uDecode(b64),{maxOutputLength:131072}).toString('utf8');
       const obj = JSON.parse(json);
       return obj && typeof obj === 'object' ? obj : null;
     } catch (_) {
@@ -227,55 +230,300 @@ class FragReassembler {
 // ---------------------------------------------------------------------------
 // 邀请码
 // ---------------------------------------------------------------------------
-const INVITE_PREFIX = 'SBX1-';
+const INVITE_PREFIX = 'SBX2-';
+// Shorter invite: SBX3- compact tuple + raw deflate + base64url (much shorter than JSON v2);
+// legacy SBX2Z- and SBX2- remain accepted for existing invites / older clients.
+const INVITE_DEFLATE_PREFIX = 'SBX2Z-';
+const INVITE_COMPACT_PREFIX = 'SBX3-';
 const ROOM_ID_RE = /^SQ-[A-Z0-9]{4}$/;
 const CODE_RE = /^\d{6}$/;
+const CAPABILITY_ORDER = ['roster8', 'locationPath', 'incomeDelta', 'rescue', 'audioSource'];
+
+function isInvitePrefix(text) {
+  const s = String(text == null ? '' : text);
+  return s.startsWith(INVITE_COMPACT_PREFIX) || s.startsWith(INVITE_DEFLATE_PREFIX) || s.startsWith(INVITE_PREFIX);
+}
+
+// 定长字段后跟变长段（roomName / ep / lan / relay），整体经 brotli 或 deflate 压缩：
+//   [0]      v=2
+//   [1..12]  epoch（24 hex → 12B）
+//   [13..15] roomId（SQ- 后 4 字符，base36 打包 → 3B）
+//   [16..18] code（6 位数字 BCD → 3B）
+//   [19..50] pk 原始 32B
+//   [51..54] exp：相对当前时间的秒偏移（上限 30 天），0 表示无过期
+//   [55]     capabilities 位掩码
+//   [56..59] hostId（h_ 后 8 hex → 4B）
+//   [... ]   roomName：varint 长度 + UTF-8（限 16 字符）
+//   [... ]   flags：bit0-2 ep 数量（≤4）、bit3 hp 显式存在、bit4-5 lan 数量（≤2）
+//   [... ]   ep × n：IPv4 → 4B 地址 + 2B 端口；否则 0xFF + varint 长度 + UTF-8
+//   [... ]   hp 显式时 2B 端口（8787 缺省省略）
+//   [... ]   lan × n：IPv4 → 4B 地址；否则 varint 长度 + UTF-8
+//   [... ]   relay：varint 长度 + UTF-8（0 = 空）
+const B36_ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const EP_RE = /^[A-Za-z0-9.-]{1,64}:\d{1,5}$/;
+const LAN_RE = /^(?:localhost|[0-9.]{7,15})$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const EXP_MAX_OFFSET_S = 30 * 24 * 3600;
+const DEFAULT_HTTP_PORT = 8787;
+
+function ipv4Bytes(host) {
+  const m = String(host || '').match(IPV4_RE);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((o) => o > 255)) return null;
+  return Buffer.from(octets);
+}
 
 function encodeInvite(payload) {
-  return INVITE_PREFIX + b64u(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const p = payload || {};
+  // 定长字段无法容纳非法值（打包会被静默改写成别的合法值），与旧行为「解码返回 null」保持等价：编码期直接拒绝。
+  if (!/^[0-9a-f]{24}$/.test(String(p.epoch))) throw new TypeError('bad invite epoch');
+  if (!ROOM_ID_RE.test(String(p.r || ''))) throw new TypeError('bad invite roomId');
+  if (!CODE_RE.test(String(p.c || ''))) throw new TypeError('bad invite code');
+  if (!/^h_[0-9a-f]{8}$/.test(String(p.id || ''))) throw new TypeError('bad invite hostId');
+  let pk;
+  try { pk = b64uDecode(p.pk); } catch (_) { pk = null; }
+  if (!pk || pk.length !== 32) throw new TypeError('bad invite public key');
+  const out = [];
+  const vint = (n) => {
+    n = Math.max(0, Math.floor(Number(n) || 0));
+    do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 0x80; out.push(b); } while (n);
+  };
+  out.push(2);
+  out.push(...Buffer.from(p.epoch, 'hex'));
+  let rv = 0;
+  for (const ch of Array.from(String(p.r).slice(3, 7))) {
+    const i = B36_ALPHABET.indexOf(ch);
+    rv = rv * 36 + (i < 0 ? 0 : i);
+  }
+  out.push((rv >>> 16) & 0xff, (rv >>> 8) & 0xff, rv & 0xff);
+  const digits = Array.from(String(p.c)).map(Number);
+  for (let i = 0; i < 3; i++) out.push(((digits[i * 2] << 4) | digits[i * 2 + 1]) & 0xff);
+  out.push(...pk);
+  const expAt = Number(p.exp);
+  const expOff = Number.isFinite(expAt) && expAt > Date.now()
+    ? Math.min(EXP_MAX_OFFSET_S, Math.max(1, Math.round((expAt - Date.now()) / 1000))) : 0;
+  out.push((expOff >>> 24) & 0xff, (expOff >>> 16) & 0xff, (expOff >>> 8) & 0xff, expOff & 0xff);
+  const caps = Array.isArray(p.capabilities) ? p.capabilities : CAPABILITY_ORDER;
+  let capBits = 0;
+  CAPABILITY_ORDER.forEach((name, i) => { if (caps.includes(name)) capBits |= 1 << i; });
+  out.push(capBits & 0xff);
+  const hid = String(p.id || '').match(/^h_([0-9a-f]{8})$/);
+  out.push(...(hid ? Buffer.from(hid[1], 'hex') : Buffer.alloc(4)));
+  const name = Array.from(typeof p.n === 'string' ? p.n : '').slice(0, 16).join('');
+  const nameBuf = Buffer.from(name, 'utf8');
+  vint(nameBuf.length);
+  out.push(...nameBuf);
+  const eps = [];
+  for (const s of Array.isArray(p.ep) ? p.ep : []) {
+    if (eps.length >= 4) break;
+    const hp = typeof s === 'string' && EP_RE.test(s) ? parseHostPort(s) : null;
+    if (hp) eps.push(hp);
+  }
+  const lans = (Array.isArray(p.lan) ? p.lan : []).filter((x) => typeof x === 'string' && LAN_RE.test(x)).slice(0, 2);
+  const hpRaw = Number(p.hp) || 0;
+  const hpExplicit = hpRaw > 0 && hpRaw < 65536 && hpRaw !== DEFAULT_HTTP_PORT;
+  const relay = typeof p.relay === 'string' && EP_RE.test(p.relay) ? p.relay : '';
+  out.push((epCountFlags(eps.length, hpExplicit, lans.length)));
+  for (const hp of eps) {
+    const ip = ipv4Bytes(hp.host);
+    if (ip) { out.push(...ip, (hp.port >>> 8) & 0xff, hp.port & 0xff); }
+    else { out.push(0xff); vint(Buffer.byteLength(hp.host, 'utf8')); out.push(...Buffer.from(hp.host, 'utf8'), (hp.port >>> 8) & 0xff, hp.port & 0xff); }
+  }
+  if (hpExplicit) out.push((hpRaw >>> 8) & 0xff, hpRaw & 0xff);
+  for (const s of lans) {
+    const ip = ipv4Bytes(s);
+    if (ip) out.push(...ip);
+    else { out.push(0xff); vint(Buffer.byteLength(s, 'utf8')); out.push(...Buffer.from(s, 'utf8')); }
+  }
+  vint(Buffer.byteLength(relay, 'utf8'));
+  out.push(...Buffer.from(relay, 'utf8'));
+  const raw = Buffer.from(out);
+  let best = null;
+  try { best = zlib.deflateRawSync(raw, { level: 9 }); } catch (_) {}
+  try {
+    const br = zlib.brotliCompressSync(raw, { params: {
+      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+      [zlib.constants.BROTLI_PARAM_LGWIN]: 16,
+      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+    } });
+    if (!best || br.length < best.length) best = br;
+  } catch (_) {}
+  if (!best || best.length >= raw.length) best = raw;
+  return INVITE_COMPACT_PREFIX + b64u(best);
+}
+
+function epCountFlags(epCount, hpExplicit, lanCount) {
+  return (epCount & 7) | (hpExplicit ? 8 : 0) | ((lanCount & 3) << 4);
+}
+
+function decodeInviteBinary(buf, now) {
+  if (!Buffer.isBuffer(buf) || buf.length < 61 || buf[0] !== 2) return null;
+  let off = 1;
+  const take = (n) => {
+    if (off + n > buf.length) return null;
+    const s = buf.subarray(off, off + n);
+    off += n;
+    return s;
+  };
+  const readVint = () => {
+    let shift = 0, result = 0, b;
+    do {
+      if (off >= buf.length || shift > 28) return null;
+      b = buf[off++];
+      result |= (b & 0x7f) << shift;
+      shift += 7;
+    } while (b & 0x80);
+    return result;
+  };
+  const epoch = take(12); if (!epoch) return null;
+  const rid = take(3); if (!rid) return null;
+  const code = take(3); if (!code) return null;
+  const pk = take(32); if (!pk) return null;
+  const expBuf = take(4); if (!expBuf) return null;
+  const caps = take(1); if (!caps) return null;
+  const hid = take(4); if (!hid) return null;
+  const nameLen = readVint(); if (nameLen === null || nameLen > 64) return null;
+  const nameBuf = take(nameLen); if (!nameBuf) return null;
+  const flags = take(1); if (!flags) return null;
+  const epCount = flags[0] & 7;
+  const hpExplicit = (flags[0] & 8) !== 0;
+  const lanCount = (flags[0] >>> 4) & 3;
+  const eps = [];
+  for (let i = 0; i < epCount; i++) {
+    if (off >= buf.length) return null;
+    if (buf[off] === 0xff) {
+      off += 1;
+      const len = readVint(); if (len === null || len > 80) return null;
+      const host = take(len); if (!host) return null;
+      const port = take(2); if (!port) return null;
+      eps.push(host.toString('utf8') + ':' + port.readUInt16BE(0));
+    } else {
+      const ip = take(4); if (!ip) return null;
+      const port = take(2); if (!port) return null;
+      eps.push(Array.from(ip).join('.') + ':' + port.readUInt16BE(0));
+    }
+  }
+  let hp = DEFAULT_HTTP_PORT;
+  if (hpExplicit) {
+    const p = take(2); if (!p) return null;
+    const v = p.readUInt16BE(0);
+    if (v > 0 && v < 65536) hp = v;
+  }
+  const lans = [];
+  for (let i = 0; i < lanCount; i++) {
+    if (off >= buf.length) return null;
+    if (buf[off] === 0xff) {
+      off += 1;
+      const len = readVint(); if (len === null || len > 16) return null;
+      const s = take(len); if (!s) return null;
+      lans.push(s.toString('utf8'));
+    } else {
+      const ip = take(4); if (!ip) return null;
+      lans.push(Array.from(ip).join('.'));
+    }
+  }
+  const relayLen = readVint(); if (relayLen === null || relayLen > 80) return null;
+  const relayBuf = take(relayLen); if (!relayBuf) return null;
+  const expOff = expBuf.readUInt32BE(0);
+  return {
+    v: 2,
+    epoch: epoch.toString('hex'),
+    capabilities: CAPABILITY_ORDER.filter((_, i) => caps[0] & (1 << i)),
+    r: 'SQ-' + Array.from({ length: 4 }, (_, i) => B36_ALPHABET[Math.floor(rid.readUIntBE(0, 3) / 36 ** (3 - i)) % 36]).join(''),
+    c: Array.from(code).map((b) => String((b >>> 4) & 0xf) + String(b & 0xf)).join(''),
+    n: nameBuf.toString('utf8'),
+    id: 'h_' + hid.toString('hex'),
+    pk: b64u(pk),
+    ep: eps,
+    lan: lans,
+    relay: relayBuf.toString('utf8'),
+    hp,
+    exp: expOff > 0 ? now + expOff * 1000 : 0,
+  };
+}
+
+// 兼容校验/归一化：新二进制与旧 JSON（SBX3 元组 / SBX2Z / SBX2）共用同一套等价校验。
+function finishInvite(obj) {
+  if (!obj || typeof obj !== 'object' || Number(obj.v) !== 2 || !/^[0-9a-f]{24}$/.test(String(obj.epoch || '')) || !Array.isArray(obj.capabilities)) return null;
+  if (!ROOM_ID_RE.test(String(obj.r || ''))) return null;
+  if (!CODE_RE.test(String(obj.c || ''))) return null;
+  if (!/^h_[0-9a-f]{8}$/.test(String(obj.id || ''))) return null;
+  const pk = b64uDecode(obj.pk);
+  if (!pk || pk.length !== 32) return null;
+  const ep = Array.isArray(obj.ep) ? obj.ep.filter((x) => typeof x === 'string' && EP_RE.test(x)).slice(0, 8) : [];
+  const relay = typeof obj.relay === 'string' && EP_RE.test(obj.relay) ? obj.relay : '';
+  const exp = Number(obj.exp);
+  const hpRaw = Number(obj.hp);
+  return {
+    v: 2, epoch: String(obj.epoch), capabilities: obj.capabilities.slice(0, 16),
+    r: String(obj.r),
+    c: String(obj.c),
+    n: typeof obj.n === 'string' ? obj.n.slice(0, 48) : '',
+    id: String(obj.id),
+    pk: String(obj.pk),
+    ep, lan: Array.isArray(obj.lan) ? obj.lan.filter(x => typeof x === 'string' && LAN_RE.test(x)).slice(0, 6) : [],
+    relay,
+    hp: Number.isFinite(hpRaw) && hpRaw > 0 && hpRaw < 65536 ? Math.floor(hpRaw) : 0,
+    exp: Number.isFinite(exp) ? exp : 0,
+  };
+}
+
+function inviteTupleToObj(arr) {
+  if (!Array.isArray(arr) || arr.length < 11) return null;
+  const capStr = String(arr[1] == null ? '' : arr[1]);
+  return {
+    v: Number(arr[0]), capabilities: capStr ? capStr.split(/\s+/).filter(Boolean) : [],
+    epoch: arr[2], r: arr[3], c: arr[4], n: arr[5], id: arr[6], pk: arr[7],
+    ep: typeof arr[8] === 'string' && arr[8] ? arr[8].split(',').filter(Boolean) : [],
+    hp: arr[9], relay: arr[10], exp: arr[11], lan: typeof arr[12] === 'string' && arr[12] ? arr[12].split(',').filter(Boolean) : []
+  };
 }
 
 function decodeInvite(text) {
   const raw = String(text == null ? '' : text).trim();
-  if (!raw || raw.length > 4096 || !raw.startsWith(INVITE_PREFIX)) return null;
+  if (!raw || raw.length > 4096) return null;
+  const compact = raw.startsWith(INVITE_COMPACT_PREFIX);
+  const compressed = compact || raw.startsWith(INVITE_DEFLATE_PREFIX);
+  const prefix = compact ? INVITE_COMPACT_PREFIX : (compressed ? INVITE_DEFLATE_PREFIX : INVITE_PREFIX);
+  if (!raw.startsWith(prefix)) return null;
   try {
-    const body = raw.slice(INVITE_PREFIX.length);
-    const buf = b64uDecode(body);
-    const obj = JSON.parse(buf.toString('utf8'));
-    // 拒绝粘贴了多余字符 / 被改写过的邀请码：必须是规范 base64url 编码
+    const body = raw.slice(prefix.length);
+    let buf = b64uDecode(body);
+    if (!buf || !buf.length) return null;
     if (b64u(buf) !== body) return null;
-    if (!obj || typeof obj !== 'object' || obj.v !== 1) return null;
-    if (!ROOM_ID_RE.test(String(obj.r || ''))) return null;
-    if (!CODE_RE.test(String(obj.c || ''))) return null;
-    if (!/^h_[0-9a-f]{8}$/.test(String(obj.id || ''))) return null;
-    const pk = b64uDecode(obj.pk);
-    if (!pk || pk.length !== 32) return null;
-    const ep = Array.isArray(obj.ep) ? obj.ep.filter((x) => typeof x === 'string' && /^[^\s:]{1,64}:\d{1,5}$/.test(x)).slice(0, 8) : [];
-    const relay = typeof obj.relay === 'string' && /^[^\s:]{1,64}:\d{1,5}$/.test(obj.relay) ? obj.relay : '';
-    const exp = Number(obj.exp);
-    const hpRaw = Number(obj.hp);
-    return {
-      v: 1,
-      r: String(obj.r),
-      c: String(obj.c),
-      n: typeof obj.n === 'string' ? obj.n.slice(0, 48) : '',
-      id: String(obj.id),
-      pk: String(obj.pk),
-      ep,
-      relay,
-      cl: Number(obj.cl) === 1 ? 1 : 0,
-      hp: Number.isFinite(hpRaw) && hpRaw > 0 && hpRaw < 65536 ? Math.floor(hpRaw) : 0,
-      exp: Number.isFinite(exp) ? exp : 0,
-    };
+    if (compact) {
+      // 新 SBX3：定长 + 变长二进制（brotli / deflate / 原样）；首字节 0x02 = v2 二进制。
+      for (const cand of [tryBrotli(buf), tryInflateRaw(buf), buf]) {
+        if (cand && cand.length && cand[0] === 2) {
+          const inv = decodeInviteBinary(cand, Date.now());
+          if (inv) return finishInvite(inv);
+        }
+      }
+      // 旧 SBX3 JSON 元组（deflate）；SBX2Z-/SBX2- 为 JSON 对象，元组与对象都接受。
+      const obj = inviteTupleToObj(JSON.parse(tryInflateRaw(buf).toString('utf8')));
+      return obj ? finishInvite(obj) : null;
+    }
+    const obj = JSON.parse(zlib.inflateRawSync(buf, { maxOutputLength: 4096 }).toString('utf8'));
+    return finishInvite(obj);
   } catch (_) {
     return null;
   }
+}
+
+function tryBrotli(buf) {
+  try { return zlib.brotliDecompressSync(buf, { maxOutputLength: 4096 }); } catch (_) { return null; }
+}
+function tryInflateRaw(buf) {
+  try { return zlib.inflateRawSync(buf, { maxOutputLength: 4096 }); } catch (_) { return null; }
 }
 
 // ---------------------------------------------------------------------------
 // STUN client（RFC 5389 Binding Request，仅 IPv4 / UDP）
 // ---------------------------------------------------------------------------
 const STUN_MAGIC = 0x2112a442;
+// 与 17.0.6Beta 相同的默认映射探测服务；跨网直连打洞需要房主公网映射端点。
+// 管理员仍可用 SB_SQUAD_STUN=off 关闭，或指定其他已批准的映射服务。
 const DEFAULT_STUN = ['stun.cloudflare.com:3478', 'stun.l.google.com:19302', 'stun.miwifi.com:3478'];
 
 function stunServers() {
@@ -283,7 +531,7 @@ function stunServers() {
   if (env !== undefined && env !== null) {
     const s = String(env).trim();
     if (!s || /^(off|none|0|false|no)$/i.test(s)) return [];
-    return s.split(',').map((x) => x.trim()).filter((x) => /^[^\s:]{1,64}:\d{1,5}$/.test(x));
+    return s.split(',').map((x) => x.trim()).filter((x) => /^[A-Za-z0-9.-]{1,64}:\d{1,5}$/.test(x));
   }
   return DEFAULT_STUN.slice();
 }
@@ -452,7 +700,7 @@ function lanIPv4() {
 
 /** "host:port" 解析；IPv6 不支持（v1 只做 IPv4 LAN / P2P）。 */
 function parseHostPort(s) {
-  const m = String(s == null ? '' : s).trim().match(/^([^\s:]{1,64}):(\d{1,5})$/);
+  const m = String(s == null ? '' : s).trim().match(/^([A-Za-z0-9.-]{1,64}):(\d{1,5})$/);
   if (!m) return null;
   const port = Number(m[2]);
   if (!(port > 0 && port < 65536)) return null;
@@ -486,6 +734,9 @@ module.exports = {
   unpackPacket,
   FragReassembler,
   INVITE_PREFIX,
+  INVITE_DEFLATE_PREFIX,
+  INVITE_COMPACT_PREFIX,
+  isInvitePrefix,
   encodeInvite,
   decodeInvite,
   stunServers,

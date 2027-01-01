@@ -1,614 +1,385 @@
-"""StarBox 17.0.6Beta 小队 · 对讲机（Radio）音频模块
-===========================================================================
-由 voice/starvoice_worker.py 在内部使用（不开新端口，不复用 PTT 热键路径）：
-
-  - 采集：PCM s16le 单声道 8000 Hz，20 ms/帧（160 样本 = 320 字节），音量按 micVolume(0..200%) 缩放；
-  - 播放：收到对端帧后按 speakerVolume(0..200%) 缩放播放，队列上限 10 帧（≈200 ms），满了丢最旧的，防止堆积延迟；
-  - 设备缺失 / sounddevice 不可用时绝不崩溃：available=false + 可读 message，语音播报与 PTT 不受影响；
-  - 离线自测：环境变量 SB_SQUAD_RADIO_LOOPBACK=1 时不碰真实声卡，采集线程产生确定性测试帧，
-    播放线程只计数（rxFrames / rxBytes / rxFirstHex），供 tools/squad-selftest.js 验证三条链路转发；
-  - 不打印、不落盘任何音频内容。
+"""星桥小队对讲。只有明确的 radio_set 授权才会创建采集流。
+每源保留身份、代次、源序号和采样时刻。输入原幅传到星桥，接收端按 20 ms 混音。
 """
 from __future__ import annotations
-
-import array
 import base64
 import os
-import queue
+import re
 import struct
-import sys
 import threading
 import time
 
-SAMPLE_RATE = 8000
-FRAME_SAMPLES = 160
-FRAME_BYTES = 320          # 20 ms · s16le · mono
-QUEUE_MAX_FRAMES = 10      # ≈200 ms 缓冲上限
-
-# 回环自测帧：前 8 字节 = b"SBRD" + u32le(seq)，其余为确定性填充
-LOOPBACK_MAGIC = b"SBRD"
-LOOPBACK_FIRST_HEX = "5342524401000000"
+from .radio_mixer import SourceMixer, SAMPLE_RATE, FRAME_SAMPLES, FRAME_BYTES, FRAME_MS
 
 
-def _short(exc, limit: int = 72) -> str:
-    s = str(exc or "").strip().replace("\n", " ")
-    return s[:limit]
+def loopback_frame(seq):
+    # 仅隔离自测使用，不读取设备。稳定低幅样本便于测量增益。
+    return struct.pack("<160h", *(int(((i+seq) % 32-16)*60) for i in range(FRAME_SAMPLES)))
 
 
-def apply_gain(pcm: bytes, volume: int) -> bytes:
-    """int16le 采样按 volume%（0..200）线性缩放并饱和；100% 原样返回。"""
-    if not pcm or volume == 100:
-        return pcm
-    usable = len(pcm) - (len(pcm) % 2)
-    if usable <= 0:
-        return pcm
-    arr = array.array("h")
-    arr.frombytes(pcm[:usable])
-    if sys.byteorder != "little":
-        arr.byteswap()
-    g = max(0, min(200, int(volume))) / 100.0
-    for i in range(len(arr)):
-        v = int(arr[i] * g)
-        if v > 32767:
-            v = 32767
-        elif v < -32768:
-            v = -32768
-        arr[i] = v
-    if sys.byteorder != "little":
-        arr.byteswap()
-    return arr.tobytes()
+def normalized_name(name):
+    return re.sub(r"\s+", " ", str(name).replace("（", "(").replace("）", ")")).strip().casefold()
 
 
-def loopback_frame(seq: int) -> bytes:
-    header = struct.pack("<4sI", LOOPBACK_MAGIC, int(seq) & 0xFFFFFFFF)
-    body = bytes(((i * 7 + seq * 13) & 0xFF) for i in range(FRAME_BYTES - len(header)))
-    return header + body
+def api_rank(api):
+    api = api.upper()
+    for i, key in enumerate(("WASAPI", "DIRECTSOUND", "MME", "WDM")):
+        if key in api:
+            return i
+    return 4
+
+
+def primary_devices(rows):
+    """跨 API 驱动合并，同一 API 中的真同名端点用序号区分。保留高级列表。"""
+    grouped = {}
+    ordinals = {}
+    aliases = re.compile(r"sound mapper|primary sound|primary sound capture|主声音驱动|主声音捕获|声音映射器|立体声混音|stereo mix|loopback", re.I)
+    for row in rows:
+        if row.get("kind") not in ("in", "out") or not row.get("active", True):
+            continue
+        if aliases.search(row["name"]):
+            continue
+        name = normalized_name(row["name"])
+        api_key = (row["kind"], name, row["api"])
+        i = ordinals[api_key] = ordinals.get(api_key, 0) + 1
+        key = (row["kind"], name, i)
+        score = (not row["default"], api_rank(row["api"]), row["id"])
+        if key not in grouped or score < grouped[key][0]:
+            grouped[key] = (score, dict(row))
+    visible = []
+    for (kind, name, i), (_, row) in grouped.items():
+        # MME 可能截断长设备名，只在唯一长名称匹配时合并。
+        if row["api"].upper().endswith("MME") and len(name) >= 30:
+            matches = [v[1] for (k, n, j), v in grouped.items() if k == kind and i == j and n != name and n.startswith(name)]
+            if len(matches) == 1:
+                if row["default"]:
+                    matches[0]["default"] = True
+                continue
+        if i > 1:
+            row["displayName"] = row["name"] + f" ({i})"
+        visible.append(row)
+    return sorted(visible, key=lambda r: (r["kind"], not r["default"], api_rank(r["api"]), r["name"], r["id"]))
+
+
+def resample(data: bytes, src_count: int, dst_count: int, in_channels=1, out_channels=1) -> bytes:
+    """适配仅支持系统原生采样率的声卡；仅队内音频使用。"""
+    if src_count == dst_count and in_channels == out_channels == 1:
+        return data
+    import numpy as np
+    x = np.frombuffer(data, dtype="<i2").astype(np.float64).reshape(src_count, in_channels).mean(axis=1)
+    if dst_count < src_count:
+        edges = np.linspace(0, src_count, dst_count+1)
+        areas = np.interp(edges, np.arange(src_count+1), np.r_[0., x.cumsum()])
+        out = np.diff(areas) * dst_count / src_count
+    else:
+        out = np.interp(np.arange(dst_count)*src_count/dst_count, np.arange(src_count), x)
+    if out_channels > 1:
+        out = np.repeat(out, out_channels)
+    return np.clip(np.rint(out), -32768, 32767).astype("<i2").tobytes()
 
 
 class RadioAudio:
     def __init__(self, on_frame=None, on_error=None):
-        """on_frame(b64: str) 采集到一帧时回调；on_error(code: str, message: str) 设备异常时回调。"""
         self._on_frame = on_frame
         self._on_error = on_error
         self._lock = threading.RLock()
-        self.loopback = os.environ.get("SB_SQUAD_RADIO_LOOPBACK") == "1"
-
-        self.capture_enabled = False   # Node 侧决定：vox&micOn 或 ptt 按住中（且未被语音识别挂起）
-        self.capturing = False
-        self.mic_volume = 100
-        self.speaker_volume = 100
-
-        self.available = False
-        self.capture_ok = False
-        self.playback_ok = False
-        self.message = ""
-        self.device = ""
-        # v4：用户选择的设备（空串 = 跟随系统默认；否则为 sounddevice 设备索引字符串）
-        self.mic_device = ""
-        self.speaker_device = ""
-        self._mic_ok = False
-        self._spk_ok = False
-        self._pd = None            # 已解析的 sounddevice 模块
-
-        self.txFrames = 0
-        self.txBytes = 0
-        self.rxFrames = 0
-        self.rxBytes = 0
-        self.dropFrames = 0
-        self.txFirstHex = ""
-        self.rxFirstHex = ""
-        self._tx_seq = 0
-        self._lb_next = None
-
-        self._cap_wake = threading.Event()
+        self._input_lock = threading.Lock()
+        self._output_lock = threading.Lock()
         self._stop = threading.Event()
-        self._q: "queue.Queue[bytes]" = queue.Queue(maxsize=QUEUE_MAX_FRAMES)
+        self._wake = threading.Event()
+        self._in_stream = self._out_stream = None
+        self.loopback = os.environ.get("SB_SQUAD_RADIO_LOOPBACK") == "1"
         self._sd = None
-        self._in_stream = None
-        self._out_stream = None
-        self._capture_thread = None
-        self._play_thread = None
+        self._devices = []
+        self._formats = {}
+        self._active = {"in": None, "out": None}
+        self._names = {"in": "", "out": ""}
+        self._desired_names = {"in": "", "out": ""}
+        self._selected = {"in": "", "out": ""}
+        self._errors = {"in": "", "out": ""}
+        self._blocked = set()
+        self.capture_enabled = self.playback_enabled = self.capturing = False
+        self._epoch = self._stream = ""
+        self._lease = 0
+        self.txFrames = self.rxFrames = self.dropFrames = 0
+        self._mixer = SourceMixer()
+        self._mixer.configure("", 0, [], {}, 100)
+        self._last_probe = -1e9
+        self._threads = [
+            threading.Thread(target=self._capture_loop, daemon=True, name="SquadCapture"),
+            threading.Thread(target=self._playback_loop, daemon=True, name="SquadPlayback"),
+        ]
+        for thread in self._threads:
+            thread.start()
 
-        self._probe()
-        self._start_threads()
-
-    # ------------------------------------------------------------------ 设备探测
-    def _probe(self) -> None:
-        if self.loopback:
-            self.available = True
-            self.capture_ok = True
-            self.playback_ok = True
-            self._mic_ok = True
-            self._spk_ok = True
-            self.device = "loopback"
-            self.message = ""
-            return
-        try:
-            import sounddevice as sd  # type: ignore
-        except Exception:
-            self.message = "音频组件 sounddevice 不可用，对讲机暂不可用（语音播报与按住说话不受影响）。"
-            return
-        self._sd = sd
-        self._pd = sd
-        try:
-            sd.query_devices()
-        except Exception as exc:
-            self.message = f"音频设备查询失败：{_short(exc)}"
-            return
-        self._recompute_ok_locked()
-        try:
-            din, dout = sd.default.device
-            self.device = f"in={din},out={dout}"
-        except Exception:
-            self.device = ""
-        self._recalc_message_locked()
-
-    # ---- v4：音频设备枚举 / 选择 ------------------------------------------------
-    def _device_table(self):
-        """[(idx, name, hostapi, in_ch, out_ch)]；失败返回 None。"""
-        if self.loopback:
-            return []
-        sd = self._sd
-        if sd is None:
+    def _format(self, idx, dev, kind):
+        channels = int(dev.get("max_input_channels" if kind == "in" else "max_output_channels", 0))
+        check = self._sd.check_input_settings if kind == "in" else self._sd.check_output_settings
+        if channels < 1:
             return None
-        try:
-            devs = sd.query_devices()
-            apis = sd.query_hostapis()
-        except Exception:
-            return None
-        table = []
-        for idx, d in enumerate(devs):
-            try:
-                api = ""
-                try:
-                    api = str(apis[int(d.get("hostapi", 0))].get("name") or "")
-                except Exception:
-                    api = ""
-                table.append((
-                    int(idx), str(d.get("name") or ("设备 " + str(idx))), api,
-                    int(d.get("max_input_channels") or 0), int(d.get("max_output_channels") or 0),
-                ))
-            except Exception:
+        for rate in dict.fromkeys((SAMPLE_RATE, int(dev.get("default_samplerate", 0) or 0), 48000, 44100)):
+            if not 8000 <= rate <= 192000 or rate % 50:
                 continue
-        return table
-
-    @staticmethod
-    def _clean_dev(v) -> str:
-        if v is None:
-            return ""
-        if isinstance(v, bool):
-            return ""
-        s = str(v).strip()
-        if not s or s.lower() in ("auto", "default", "-1"):
-            return ""
-        try:
-            n = int(s)
-        except Exception:
-            return ""
-        return str(n) if n >= 0 else ""
-
-    def _device_names(self):
-        sd = self._sd
-        try:
-            din, dout = sd.default.device
-        except Exception:
-            din, dout = -1, -1
-        return din, dout
-
-    def _dev_by_id(self, dev_id: str, kind: str):
-        """按用户选择的设备 id 查设备；无效返回 None。kind: 'in' | 'out'。"""
-        table = self._device_table()
-        if not table or not dev_id:
-            return None
-        try:
-            want = int(dev_id)
-        except Exception:
-            return None
-        for idx, name, api, ic, oc in table:
-            if idx == want:
-                if kind == "in" and ic > 0:
-                    return (idx, name)
-                if kind == "out" and oc > 0:
-                    return (idx, name)
+            for count in range(1, min(2, channels)+1):
+                try:
+                    check(device=idx, channels=count, samplerate=rate, dtype="int16")
+                    return rate, count
+                except Exception:
+                    continue
         return None
 
-    def _recompute_ok_locked(self) -> None:
-        table = self._device_table()
-        if table is None:
-            self.capture_ok = False
-            self.playback_ok = False
-            self._mic_ok = False
-            self._spk_ok = False
-            self.available = False
-            return
+    def _enumerate(self):
         if self.loopback:
-            self.capture_ok = self.playback_ok = self._mic_ok = self._spk_ok = self.available = True
-            return
-        any_in = any(r[3] > 0 for r in table)
-        any_out = any(r[4] > 0 for r in table)
-        din, dout = self._device_names()
-        if self.mic_device and self._dev_by_id(self.mic_device, "in") is None:
-            self.mic_device = ""
-        if self.speaker_device and self._dev_by_id(self.speaker_device, "out") is None:
-            self.speaker_device = ""
-        if self.mic_device:
-            self.capture_ok = True
-        else:
-            self.capture_ok = bool(any_in or (isinstance(din, int) and din >= 0))
-        if self.speaker_device:
-            self.playback_ok = True
-        else:
-            self.playback_ok = bool(any_out or (isinstance(dout, int) and dout >= 0))
-        self._mic_ok = self.capture_ok
-        self._spk_ok = self.playback_ok
-        self.available = bool(self.capture_ok or self.playback_ok)
+            return ([{"id": "lb-"+k, "kind": k, "api": "test", "name": "隔离模拟"+("麦克风" if k=="in" else "扬声器"),
+                      "default": True} for k in ("in", "out")], {})
+        if self._sd is None:
+            import sounddevice
+            self._sd = sounddevice
+        devices = self._sd.query_devices()
+        hosts = self._sd.query_hostapis()
+        defaults = self._sd.default.device
+        rows, formats = [], {}
+        for idx, dev in enumerate(devices):
+            api = str(hosts[dev.get("hostapi", 0)].get("name") or "")
+            name = str(dev.get("name") or "").strip()
+            if not name:
+                continue
+            for i, kind in enumerate(("in", "out")):
+                fmt = self._format(idx, dev, kind)
+                if not fmt:
+                    continue
+                formats[kind, str(idx)] = fmt
+                rows.append({"id": str(idx), "kind": kind, "api": api, "name": name,
+                             "default": idx == defaults[i]})
+        return rows, formats
 
-    def list_devices(self) -> dict:
-        """枚举可供选择的麦克风 / 扬声器设备（v4）。默认设备排在最前（default=True）。"""
+    def _probe(self, force=False):
         with self._lock:
-            if self.loopback:
-                return {
-                    "ok": True, "devices": [
-                        {"id": "lb-in", "name": "Loopback Microphone", "kind": "in", "hostapi": "loopback", "default": True},
-                        {"id": "lb-out", "name": "Loopback Speaker", "kind": "out", "hostapi": "loopback", "default": True},
-                    ],
-                    "micDevice": "", "speakerDevice": "",
-                    "defaultMic": "lb-in", "defaultSpeaker": "lb-out",
-                }
-            table = self._device_table()
-            if table is None:
-                return {"ok": False, "devices": [], "micDevice": self.mic_device, "speakerDevice": self.speaker_device,
-                        "message": self.message or "无法枚举音频设备"}
+            now = time.monotonic()
+            if not force and now - self._last_probe < 5:
+                return
+            self._last_probe = now
             try:
-                din, dout = self._device_names()
+                rows, formats = self._enumerate()
             except Exception:
-                din, dout = -1, -1
-            devs = []
-            for idx, name, api, ic, oc in table:
-                if ic > 0:
-                    devs.append({"id": str(idx), "name": name, "kind": "in", "hostapi": api, "default": idx == din})
-                if oc > 0:
-                    devs.append({"id": str(idx), "name": name, "kind": "out", "hostapi": api, "default": idx == dout})
-            # 默认设备靠前：同类里 default=True 优先（排序稳定）
-            devs.sort(key=lambda d: (0 if d["kind"] == "in" else 1, 0 if d["default"] else 1))
-            return {
-                "ok": True, "devices": devs,
-                "micDevice": self.mic_device, "speakerDevice": self.speaker_device,
-                "defaultMic": str(din) if isinstance(din, int) and din >= 0 else "",
-                "defaultSpeaker": str(dout) if isinstance(dout, int) and dout >= 0 else "",
-                "micDeviceName": self._label_for("in", self.mic_device, table, din, bool(self.capture_ok)),
-                "speakerDeviceName": self._label_for("out", self.speaker_device, table, dout, bool(self.playback_ok)),
-            }
+                rows, formats = [], {}
+            self._devices, self._formats = rows, formats
+            for k in ("in", "out"):
+                selected = self._selected[k]
+                desired_name = self._desired_names[k]
+                device = next((x for x in rows if x["kind"] == k and
+                               (x["id"] == selected if selected else x["default"])), None)
+                if device and desired_name and selected and normalized_name(device["name"]) != normalized_name(desired_name):
+                    device = None
+                idx = device["id"] if device else None
+                name = device["name"] if device else ""
+                if ((self._active[k] is not None and (idx != self._active[k] or name != self._names[k])) and
+                        (self.capture_enabled if k=="in" else self.playback_enabled)):
+                    self._blocked.add(k)
+                    if k == "in":
+                        self.capture_enabled = False
+                    else:
+                        self.playback_enabled = False
+                    self._error(k, "电脑音频设备已变化，已停止使用，请重新选择。")
+                self._active[k], self._names[k] = idx, name
+                if k not in self._blocked:
+                    self._errors[k] = "" if idx else ("未检测到可用麦克风，请检查权限和音频驱动。" if k=="in" else "未检测到可用扬声器，请检查连接。")
+            if not rows and self._sd is None:
+                self._errors["in"] = "音频运行环境不可用，请检查 sounddevice 和声卡驱动。"
+                self._errors["out"] = ""
 
-    def _label_for(self, kind: str, dev_id: str, table, default_idx, ok: bool) -> str:
-        if not ok:
-            return ""
-        target = dev_id
-        if not target:
-            target = str(default_idx) if isinstance(default_idx, int) and default_idx >= 0 else ""
-        for idx, name, api, ic, oc in table or []:
-            if str(idx) == target and ((kind == "in" and ic > 0) or (kind == "out" and oc > 0)):
-                return name
-        return ""
+    def list_devices(self):
+        self._probe(force=True)
+        with self._lock:
+            rows = list(self._devices)
+            main = rows if self.loopback else primary_devices(rows)
+            default_id = lambda kind: next((x["id"] for x in main if x["kind"] == kind and x["default"]), "")
+            return {"ok": bool(rows), "devices": main, "advancedDevices": rows,
+                    "defaultMic": default_id("in"), "defaultSpeaker": default_id("out"),
+                    "micDevice": self._selected["in"], "speakerDevice": self._selected["out"],
+                    "micDeviceName": self._names["in"], "speakerDeviceName": self._names["out"],
+                    "message": " ".join(v for v in self._errors.values() if v)}
 
-    def _stream_device(self, kind: str):
-        """采集 / 播放流使用的设备参数：用户已选且有效 → 索引；否则 None（跟随系统默认）。"""
-        dev_id = self.mic_device if kind == "in" else self.speaker_device
-        if not dev_id:
-            return None
-        found = self._dev_by_id(dev_id, kind)
-        if found is None:
-            return None
-        return int(found[0])
+    def _ok(self, kind):
+        return self._active[kind] is not None and kind not in self._blocked
 
-    def _recalc_message_locked(self) -> None:
-        if self.loopback:
-            self.available = True
-            self.capture_ok = True
-            self.playback_ok = True
-            self.message = ""
-            return
-        self.available = bool(self.capture_ok or self.playback_ok)
-        if not self.capture_ok and not self.playback_ok:
-            self.message = self.message or "未检测到可用的音频设备（麦克风 / 扬声器），对讲机暂不可用。"
-        elif not self.capture_ok:
-            self.message = "未检测到麦克风，对讲机目前只能收听。"
-        elif not self.playback_ok:
-            self.message = "未检测到扬声器，对讲机目前只能发送。"
-        else:
-            self.message = ""
+    def status(self):
+        self._probe()
+        with self._lock:
+            return {"available": self._ok("in") or self._ok("out"),
+                    "captureOk": self._ok("in"), "playbackOk": self._ok("out"),
+                    "capturing": self.capturing, "micDevice": self._selected["in"],
+                    "speakerDevice": self._selected["out"], "micDeviceName": self._names["in"],
+                    "speakerDeviceName": self._names["out"], "message": " ".join(v for v in self._errors.values() if v),
+                    "txFrames": self.txFrames, "txBytes": self.txFrames*FRAME_BYTES,
+                    "rxFrames": self.rxFrames, "rxBytes": self.rxFrames*FRAME_BYTES,
+                    "dropFrames": self.dropFrames+self._mixer.rejected, "sources": self._mixer.stats()}
 
-    def _emit_error(self, code: str, message: str) -> None:
-        cb = self._on_error
-        if cb is None:
-            return
-        try:
-            cb(code, message)
-        except Exception:
-            pass
+    def _error(self, kind, text):
+        self._errors[kind] = text
+        if self._on_error:
+            self._on_error("capture_failed" if kind == "in" else "playback_failed", text)
 
-    # ------------------------------------------------------------------ 线程
-    def _start_threads(self) -> None:
-        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True, name="SquadRadioCapture")
-        self._play_thread = threading.Thread(target=self._playback_loop, daemon=True, name="SquadRadioPlayback")
-        self._capture_thread.start()
-        self._play_thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._cap_wake.set()
-        try:
-            self._q.put_nowait(b"")
-        except Exception:
-            pass
-        for t in (self._capture_thread, self._play_thread):
-            if t is not None and t is not threading.current_thread():
+    def _close(self, kind):
+        attr = "_in_stream" if kind == "in" else "_out_stream"
+        lock = self._input_lock if kind == "in" else self._output_lock
+        with lock:
+            stream = getattr(self, attr)
+            setattr(self, attr, None)
+            if stream is not None:
                 try:
-                    t.join(timeout=0.4)
+                    stream.abort()
                 except Exception:
                     pass
-        self._close_input()
-        self._close_output()
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if kind == "in":
+            with self._lock:
+                self.capturing = False
 
-    # ------------------------------------------------------------------ 配置 / 状态
-    def set_config(self, capture=None, mic_volume=None, speaker_volume=None, mic_device=None, speaker_device=None) -> dict:
-        reset_in = False
-        reset_out = False
+    def set_config(self, cfg):
+        """停止命令完成后才答复 Node，旧音频端在交接期间不得继续发送。"""
+        epoch, lease, stream = str(cfg.get("epoch") or ""), int(cfg.get("lease") or 0), str(cfg.get("stream") or "")
         with self._lock:
-            if mic_volume is not None:
-                try:
-                    self.mic_volume = max(0, min(200, int(round(float(mic_volume)))))
-                except (TypeError, ValueError):
-                    pass
-            if speaker_volume is not None:
-                try:
-                    self.speaker_volume = max(0, min(200, int(round(float(speaker_volume)))))
-                except (TypeError, ValueError):
-                    pass
-            # v4：设备切换（空串 / auto / -1 = 跟随系统默认），切换后关闭旧流，下次采集/播放用新设备重开
-            if not self.loopback and self._sd is not None:
-                if mic_device is not None:
-                    want = self._clean_dev(mic_device)
-                    if want != self.mic_device:
-                        self.mic_device = want
-                        reset_in = True
-                if speaker_device is not None:
-                    want = self._clean_dev(speaker_device)
-                    if want != self.speaker_device:
-                        self.speaker_device = want
-                        reset_out = True
-                if reset_in or reset_out:
-                    self._recompute_ok_locked()
-                    self._recalc_message_locked()
-            elif self.loopback:
-                if mic_device is not None:
-                    self.mic_device = self._clean_dev(mic_device)
-                if speaker_device is not None:
-                    self.speaker_device = self._clean_dev(speaker_device)
-            if capture is not None:
-                self.capture_enabled = bool(capture) and bool(self.capture_ok)
-                self._cap_wake.set()
-        if reset_in:
-            self._close_input()
-        if reset_out:
-            self._close_output()
+            previous_epoch = self._epoch
+            change = (self._epoch, self._lease) != (epoch, lease)
+            mic, spk = str(cfg.get("micDevice") or ""), str(cfg.get("speakerDevice") or "")
+            changed_in, changed_out = mic != self._selected["in"], spk != self._selected["out"]
+            close_in = change or changed_in or not cfg.get("capture") or self._stream != stream
+            close_out = change or changed_out or not cfg.get("playback")
+            if close_in:
+                self.capture_enabled = False
+            if close_out:
+                self.playback_enabled = False
+                self._mixer.sources.clear()
+            self._epoch, self._lease, self._stream = epoch, lease, stream
+            self._selected = {"in": mic, "out": spk}
+            self._desired_names = {"in": str(cfg.get("micDeviceLabel") or ""), "out": str(cfg.get("speakerDeviceLabel") or "")}
+            if changed_in or cfg.get("selectMic"):
+                self._blocked.discard("in")
+            if changed_out or cfg.get("selectSpeaker"):
+                self._blocked.discard("out")
+            self._mixer.configure(epoch, lease, cfg.get("members") or [], cfg.get("mix") or {}, cfg.get("speakerVolume", 100))
+        if close_in:
+            self._close("in")
+        if close_out:
+            self._close("out")
+        self._probe(force=changed_in or changed_out or bool(previous_epoch != epoch) or bool(cfg.get("selectMic") or cfg.get("selectSpeaker")))
+        with self._lock:
+            self.capture_enabled = bool(epoch and lease and stream and cfg.get("capture") is True and self._ok("in"))
+            self.playback_enabled = bool(epoch and lease and cfg.get("playback") is True and self._ok("out"))
+        self._wake.set()
         return self.status()
 
-    def status(self) -> dict:
-        with self._lock:
-            table = self._device_table() if not self.loopback else []
-            try:
-                din, dout = self._device_names() if not self.loopback and self._sd is not None else (None, None)
-            except Exception:
-                din, dout = None, None
-            return {
-                "available": bool(self.available),
-                "captureOk": bool(self.capture_ok),
-                "playbackOk": bool(self.playback_ok),
-                "capturing": bool(self.capturing),
-                "micVolume": int(self.mic_volume),
-                "speakerVolume": int(self.speaker_volume),
-                "micDevice": "" if self.loopback else self.mic_device,
-                "speakerDevice": "" if self.loopback else self.speaker_device,
-                "micDeviceName": ("Loopback Microphone" if self.loopback else self._label_for("in", self.mic_device, table, din, bool(self.capture_ok))),
-                "speakerDeviceName": ("Loopback Speaker" if self.loopback else self._label_for("out", self.speaker_device, table, dout, bool(self.playback_ok))),
-                "message": self.message or "",
-                "device": self.device or "",
-                "loopback": bool(self.loopback),
-                "txFrames": int(self.txFrames),
-                "txBytes": int(self.txBytes),
-                "rxFrames": int(self.rxFrames),
-                "rxBytes": int(self.rxBytes),
-                "dropFrames": int(self.dropFrames),
-                "txFirstHex": self.txFirstHex,
-                "rxFirstHex": self.rxFirstHex,
-            }
+    def _ensure_stream(self, kind, device, fmt):
+        attr = "_in_stream" if kind == "in" else "_out_stream"
+        stream = getattr(self, attr)
+        if stream is None:
+            rate, count = fmt
+            cls = self._sd.RawInputStream if kind == "in" else self._sd.RawOutputStream
+            stream = cls(samplerate=rate, channels=count, dtype="int16", blocksize=rate//50, device=int(device))
+            setattr(self, attr, stream)
+            stream.start()
+        return stream
 
-    # ------------------------------------------------------------------ 采集
-    def _record_tx_locked(self, frame: bytes) -> None:
-        if not self.txFirstHex and len(frame) >= 16:
-            self.txFirstHex = frame[:16].hex()
-        self.txFrames += 1
-        self.txBytes += len(frame)
-
-    def _emit_frame(self, frame: bytes) -> None:
-        cb = self._on_frame
-        if cb is None:
-            return
-        try:
-            cb(base64.b64encode(frame).decode("ascii"))
-        except Exception:
-            pass
-
-    def _capture_loop(self) -> None:
+    def _capture_loop(self):
+        deadline = time.monotonic()
         while not self._stop.is_set():
             with self._lock:
-                want = bool(self.capture_enabled and self.capture_ok)
-            if not want:
-                self._close_input()
-                self._cap_wake.wait(0.1)
-                self._cap_wake.clear()
+                enabled = self.capture_enabled and self._ok("in")
+                lease, stream = self._lease, self._stream
+                device = self._active["in"]
+                fmt = self._formats.get(("in", device))
+            if not enabled:
+                if self._in_stream is not None:
+                    self._close("in")
+                self._wake.wait(0.1)
+                self._wake.clear()
+                deadline = time.monotonic()
                 continue
-            if self.loopback:
-                self._loopback_capture_once()
-            else:
-                self._real_capture_once()
-
-    def _loopback_capture_once(self) -> None:
-        now = time.monotonic()
-        if self._lb_next is None or self._lb_next < now - 0.1:
-            self._lb_next = now
-        with self._lock:
-            self._tx_seq += 1
-            raw = loopback_frame(self._tx_seq)
-            frame = apply_gain(raw, self.mic_volume)
-            self.capturing = True
-            self._record_tx_locked(frame)
-        self._emit_frame(frame)
-        # 20 ms 节拍（约 50 帧/秒），按截止时间自校正；落后超过 100ms 则重新对齐避免突发
-        self._lb_next += 0.02
-        remain = self._lb_next - time.monotonic()
-        if remain > 0:
-            self._stop.wait(remain)
-
-    def _real_capture_once(self) -> None:
-        try:
-            sd = self._sd
-            if self._in_stream is None:
-                dev = self._stream_device("in")
-                if dev is not None:
-                    self._in_stream = sd.RawInputStream(
-                        samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME_SAMPLES, device=dev,
-                    )
+            try:
+                if self.loopback:
+                    pcm = loopback_frame(self.txFrames + 1)
                 else:
-                    self._in_stream = sd.RawInputStream(
-                        samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME_SAMPLES,
-                    )
-                self._in_stream.start()
-            data, _overflowed = self._in_stream.read(FRAME_SAMPLES)
-            raw = bytes(data)
-            if len(raw) < FRAME_BYTES:
-                return
-            raw = raw[:FRAME_BYTES]
-            with self._lock:
-                frame = apply_gain(raw, self.mic_volume)
-                self.capturing = True
-                self._record_tx_locked(frame)
-            self._emit_frame(frame)
-        except Exception as exc:
-            self._close_input()
-            with self._lock:
-                self.capture_ok = False
-                self.capture_enabled = False
-                self._recalc_message_locked()
-                msg = self.message or "麦克风采集失败，对讲机暂不可用。"
-            self._emit_error("capture_failed", f"麦克风采集失败：{_short(exc)}；{msg}")
-            time.sleep(0.3)
-
-    def _close_input(self) -> None:
-        stream, self._in_stream = self._in_stream, None
-        if stream is not None:
-            try:
-                stream.stop()
+                    with self._input_lock:
+                        with self._lock:
+                            if not self.capture_enabled or lease != self._lease or stream != self._stream:
+                                continue
+                        rate, channels = fmt
+                        audio = self._ensure_stream("in", device, fmt)
+                        data, overflowed = audio.read(rate//50)
+                        pcm = resample(data, rate//50, FRAME_SAMPLES, channels)
+                        if overflowed:
+                            self.dropFrames += 1
+                with self._lock:
+                    if not self.capture_enabled or lease != self._lease or stream != self._stream:
+                        continue
+                    self.capturing = True
+                    self.txFrames += 1
+                if self._on_frame:
+                    self._on_frame(base64.b64encode(pcm).decode("ascii"), lease, stream)
+                if self.loopback:
+                    deadline = max(time.monotonic(), deadline + FRAME_MS/1000)
+                    self._stop.wait(max(0, deadline-time.monotonic()))
             except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
-        with self._lock:
-            self.capturing = False
+                with self._lock:
+                    self.capture_enabled = False
+                    self._blocked.add("in")
+                    self._error("in", "麦克风打开或采集失败，请检查权限、占用和设备选择。")
+                self._close("in")
 
-    # ------------------------------------------------------------------ 播放
-    def play(self, pcm_b64: str) -> bool:
-        """把一帧 base64 PCM 放入播放队列；队列满时丢最旧帧（保持 ≤200ms 延迟）。"""
-        if not isinstance(pcm_b64, str) or not pcm_b64 or len(pcm_b64) > 700:
-            return False
-        try:
-            frame = base64.b64decode(pcm_b64, validate=True)
-        except Exception:
-            return False
-        if len(frame) < 64 or len(frame) > 480 or (len(frame) % 2) != 0:
-            return False
+    def play(self, frame: dict):
         with self._lock:
-            if not self.playback_ok:
+            if not self.playback_enabled or not self._ok("out"):
                 self.dropFrames += 1
                 return False
-            if not self.rxFirstHex and len(frame) >= 16:
-                self.rxFirstHex = frame[:16].hex()
-        try:
-            self._q.put_nowait(frame)
-        except queue.Full:
-            try:
-                self._q.get_nowait()
-                with self._lock:
-                    self.dropFrames += 1
-            except Exception:
-                pass
-            try:
-                self._q.put_nowait(frame)
-            except Exception:
-                return False
-        return True
+            return self._mixer.push(frame)
 
-    def _playback_loop(self) -> None:
+    def _playback_loop(self):
+        deadline = time.monotonic()
         while not self._stop.is_set():
-            try:
-                frame = self._q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if not frame:
-                continue
-            if self.loopback:
-                with self._lock:
-                    out = apply_gain(frame, self.speaker_volume)
-                    self.rxFrames += 1
-                    self.rxBytes += len(out)
-                self._stop.wait(0.02)
-                continue
+            deadline += FRAME_MS/1000
             with self._lock:
-                ok = self.playback_ok
-            if not ok:
-                with self._lock:
-                    self.dropFrames += 1
-                continue
-            try:
-                sd = self._sd
-                if self._out_stream is None:
-                    dev = self._stream_device("out")
-                    if dev is not None:
-                        self._out_stream = sd.RawOutputStream(
-                            samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME_SAMPLES, device=dev,
-                        )
-                    else:
-                        self._out_stream = sd.RawOutputStream(
-                            samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME_SAMPLES,
-                        )
-                    self._out_stream.start()
-                with self._lock:
-                    out = apply_gain(frame, self.speaker_volume)
-                self._out_stream.write(out)
-                with self._lock:
+                enabled = self.playback_enabled and self._ok("out")
+                device = self._active["out"]
+                fmt = self._formats.get(("out", device))
+                lease = self._lease
+                data = self._mixer.render() if enabled else None
+            if not enabled and self._out_stream is not None:
+                self._close("out")
+            if data is not None:
+                try:
+                    if not self.loopback:
+                        with self._output_lock:
+                            with self._lock:
+                                if not self.playback_enabled or self._lease != lease:
+                                    continue
+                            rate, channels = fmt
+                            audio = self._ensure_stream("out", device, fmt)
+                            audio.write(resample(data, FRAME_SAMPLES, rate//50, 1, channels))
                     self.rxFrames += 1
-                    self.rxBytes += len(out)
-            except Exception as exc:
-                self._close_output()
-                with self._lock:
-                    self.playback_ok = False
-                    self.dropFrames += 1
-                    self._recalc_message_locked()
-                    msg = self.message or "扬声器播放失败。"
-                self._emit_error("playback_failed", f"扬声器播放失败：{_short(exc)}；{msg}")
-                time.sleep(0.15)
+                except Exception:
+                    with self._lock:
+                        self.playback_enabled = False
+                        self._blocked.add("out")
+                        self._error("out", "扬声器打开或播放失败，请检查占用和设备选择。")
+                    self._close("out")
+            now = time.monotonic()
+            if now-deadline > 0.1:
+                deadline = now
+            self._stop.wait(max(0, deadline-now))
 
-    def _close_output(self) -> None:
-        stream, self._out_stream = self._out_stream, None
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+    def stop(self):
+        with self._lock:
+            self.capture_enabled = self.playback_enabled = False
+            self._mixer.sources.clear()
+        self._stop.set()
+        self._wake.set()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=0.45)
+        self._close("in")
+        self._close("out")
+

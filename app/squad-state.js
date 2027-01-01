@@ -1,256 +1,160 @@
 'use strict';
-/*
- * StarBox 17.0.6Beta 小队 · 本地状态与身份文件
- * ---------------------------------------------------------------------------
- * 所有状态文件（.pairing / .device-token / .squad-identity.json）统一走 statePath()，
- * 这样集成自测可以在同一台电脑上用 SB_STATE_DIR 多开多个桥接实例而互不干扰。
- */
+// 17.0.6 · 一台星桥一份本地偏好。保留 Beta 文件名和可迁移字段。
+// 持久化禁止包含租约、房间码、按键按下状态、发言记录、钱包基准和队员音量。
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-
-const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F]+/g;
-
-function stateDir() {
-  return process.env.SB_STATE_DIR ? path.resolve(process.env.SB_STATE_DIR) : __dirname;
-}
-function statePath(name) {
-  return path.join(stateDir(), name);
-}
-function ensureStateDir() {
-  try { fs.mkdirSync(stateDir(), { recursive: true }); } catch (_) {}
-}
-
-/** 去控制字符、合并空白、截断。 */
-function cleanText(value, maxLen) {
-  let s = String(value == null ? '' : value).replace(CONTROL_RE, ' ');
-  s = s.replace(/\s+/g, ' ').trim();
-  const max = Number(maxLen) || 24;
-  if (s.length > max) s = s.slice(0, max).trim();
-  return s;
-}
-
-function randomHex(bytes) {
-  return crypto.randomBytes(bytes || 4).toString('hex');
-}
-function genHostId() { return 'h_' + randomHex(4); }
-function genMemberId() { return 'm_' + randomHex(4); }
-function genNonce() { return randomHex(12); }
-
-// 去掉容易看错的 0 / O / 1 / I
-const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-function genRoomId() {
-  let s = '';
-  for (let i = 0; i < 4; i++) s += ROOM_ALPHABET[crypto.randomInt(0, ROOM_ALPHABET.length)];
-  return 'SQ-' + s;
-}
-function genCode() {
-  return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-}
-
-const ID_RE = /^[hm]_[0-9a-f]{8}$/;
-function isValidId(id, role) {
-  if (!ID_RE.test(String(id || ''))) return false;
-  if (role === 'host') return String(id).startsWith('h_');
-  if (role === 'member') return String(id).startsWith('m_');
-  return true;
-}
-
 const IDENTITY_NAME = '.squad-identity.json';
-let _identityCache = null;
-let _identityCachePath = '';
-
-function defaultIdentity() {
-  return {
-    hostId: genHostId(),
-    memberId: genMemberId(),
-    alias: '',
-    relay: '',
-    // v2：位置始终共享（identity.shareLocation 仅为兼容旧文件保留字段，恒为 true）
-    shareLocation: true,
-    squadVoiceAlerts: true,
-  };
-}
-
-function identityFile() {
-  return statePath(IDENTITY_NAME);
-}
-
-function normalizeIdentity(raw) {
-  const def = defaultIdentity();
-  const out = defaultIdentity();
-  if (raw && typeof raw === 'object') {
-    if (ID_RE.test(String(raw.hostId || '')) && String(raw.hostId).startsWith('h_')) out.hostId = raw.hostId;
-    if (ID_RE.test(String(raw.memberId || '')) && String(raw.memberId).startsWith('m_')) out.memberId = raw.memberId;
-    out.alias = cleanText(raw.alias, 24);
-    out.relay = cleanRelay(raw.relay);
-    // v2：旧 identity 文件里 shareLocation=false 也不再生效，位置始终共享
-    out.shareLocation = true;
-    if (typeof raw.squadVoiceAlerts === 'boolean') out.squadVoiceAlerts = raw.squadVoiceAlerts;
-    else out.squadVoiceAlerts = def.squadVoiceAlerts;
-  }
-  return out;
-}
-
-/** 中继地址只接受 "host:port"（IPv4 或主机名），空串表示不使用。 */
-function cleanRelay(value) {
-  const s = String(value == null ? '' : value).trim();
-  if (!s) return '';
-  const m = s.match(/^([A-Za-z0-9.\-]{1,64}):(\d{1,5})$/);
-  if (!m) return '';
-  const port = Number(m[2]);
-  if (!(port > 0 && port < 65536)) return '';
-  return m[1] + ':' + port;
-}
-
-function loadIdentity() {
-  const file = identityFile();
-  if (_identityCache && _identityCachePath === file) return _identityCache;
-  let raw = null;
-  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { raw = null; }
-  const id = normalizeIdentity(raw);
-  const same = raw && raw.hostId === id.hostId && raw.memberId === id.memberId;
-  _identityCache = id;
-  _identityCachePath = file;
-  if (!same) saveIdentity(id);
-  return id;
-}
-
-function saveIdentity(id) {
-  const file = identityFile();
-  const clean = normalizeIdentity(id);
-  ensureStateDir();
-  try {
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } catch (_) {
-    try { fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 }); } catch (_) {}
-  }
-  _identityCache = clean;
-  _identityCachePath = file;
-  return clean;
-}
-
-function updateIdentity(patch) {
-  const cur = Object.assign({}, loadIdentity());
-  if (patch && typeof patch === 'object') {
-    if (Object.prototype.hasOwnProperty.call(patch, 'alias')) cur.alias = cleanText(patch.alias, 24);
-    if (Object.prototype.hasOwnProperty.call(patch, 'relay')) cur.relay = cleanRelay(patch.relay);
-    // v2：shareLocation 不再可关闭（始终 true）
-    cur.shareLocation = true;
-    if (Object.prototype.hasOwnProperty.call(patch, 'squadVoiceAlerts')) cur.squadVoiceAlerts = !!patch.squadVoiceAlerts;
-  }
-  return saveIdentity(cur);
-}
-
-function resetIdentityCache() {
-  _identityCache = null;
-  _identityCachePath = '';
-  _radioCache = null;
-  _radioCachePath = '';
-}
-
-// ---------------------------------------------------------------------------
-// v2 对讲机配置（.squad-radio.json，与 identity 同目录；重启保留）
-// ---------------------------------------------------------------------------
 const RADIO_NAME = '.squad-radio.json';
 const RADIO_MODES = ['off', 'vox', 'ptt'];
-let _radioCache = null;
-let _radioCachePath = '';
+const STRATEGIES = ['auto', 'desktop', 'remember'];
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g;
 
-function clampVolume(v, def) {
-  if (v === null || v === undefined || v === '') return def;
-  const n = Number(v);
-  if (!Number.isFinite(n)) return def;
-  return Math.max(0, Math.min(200, Math.round(n)));
+function stateDir() { return path.resolve(process.env.SB_STATE_DIR || path.join(require('node:os').homedir(),'.starbox'),'squad'); }
+function statePath(name) { return path.join(stateDir(), name); }
+function ensureStateDir() { fs.mkdirSync(stateDir(), {recursive:true, mode:0o700}); }
+function cleanText(value, maxLen = 24) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return Array.from(String(value).replace(CONTROL_RE,' ').replace(/\s+/g,' ').trim()).slice(0,maxLen).join('').trim();
 }
-
-function defaultRadio() {
-  return { mode: 'off', micOn: true, speakerOn: true, micVolume: 100, speakerVolume: 100, micDevice: '', speakerDevice: '' };
+function randomHex(bytes = 4) { return crypto.randomBytes(bytes).toString('hex'); }
+function genHostId() { return 'h_' + randomHex(); }
+function genMemberId() { return 'm_' + randomHex(); }
+function genNonce() { return randomHex(12); }
+function genRoomId() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return 'SQ-' + Array.from({length:4}, () => chars[crypto.randomInt(chars.length)]).join('');
 }
-
-function cleanRadioDevice(v) {
-  if (v === null || v === undefined) return '';
-  const s = String(v).trim();
-  if (!s || s.toLowerCase() === 'auto' || s === '-1') return '';
-  if (!/^[0-9]{1,4}$/.test(s) && !/^lb-(in|out)$/.test(s)) return '';
-  return s;
+function genCode() { return String(crypto.randomInt(1000000)).padStart(6,'0'); }
+function isValidId(id, role) {
+  return typeof id === 'string' && /^[hm]_[0-9a-f]{8}$/.test(id)
+    && (role !== 'host' || id[0] === 'h') && (role !== 'member' || id[0] === 'm');
 }
-
-function normalizeRadio(raw) {
-  const d = defaultRadio();
-  if (!raw || typeof raw !== 'object') return d;
+function cleanRelay(value) {
+  if (typeof value !== 'string') return '';
+  const m = value.trim().match(/^([A-Za-z0-9][A-Za-z0-9.-]{0,62}):(\d{1,5})$/);
+  return m && +m[2] > 0 && +m[2] <= 65535 ? m[1]+':'+Number(m[2]) : '';
+}
+// 本机凭据不进入邀请、队员列表和日志。每代房间生成不同的复连证明。
+function resumeProof(identity,epoch) {
+  return crypto.createHmac('sha256',Buffer.from(identity.resumeKey,'hex'))
+    .update(JSON.stringify(['starbox-squad-member',identity.memberId,epoch])).digest('hex').slice(0,48);
+}
+function normalizeIdentity(raw = {}) {
   return {
-    mode: RADIO_MODES.includes(raw.mode) ? raw.mode : d.mode,
-    micOn: typeof raw.micOn === 'boolean' ? raw.micOn : d.micOn,
-    speakerOn: typeof raw.speakerOn === 'boolean' ? raw.speakerOn : d.speakerOn,
-    micVolume: clampVolume(raw.micVolume, d.micVolume),
-    speakerVolume: clampVolume(raw.speakerVolume, d.speakerVolume),
-    micDevice: cleanRadioDevice(raw.micDevice),
-    speakerDevice: cleanRadioDevice(raw.speakerDevice),
+    schema:2,
+    resumeKey:typeof raw.resumeKey === 'string' && /^[a-f0-9]{64}$/.test(raw.resumeKey) ? raw.resumeKey : randomHex(32),
+    hostId:isValidId(raw.hostId,'host') ? raw.hostId : genHostId(),
+    memberId:isValidId(raw.memberId,'member') ? raw.memberId : genMemberId(),
+    alias:cleanText(raw.alias), relay:cleanRelay(raw.relay),
+    shareLocation:true, shareIncome:raw.shareIncome !== false, squadVoiceAlerts:raw.squadVoiceAlerts !== false,
   };
 }
-
-function radioFile() { return statePath(RADIO_NAME); }
-
-function loadRadio() {
-  const file = radioFile();
-  if (_radioCache && _radioCachePath === file) return Object.assign({}, _radioCache);
-  let raw = null;
-  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { raw = null; }
-  const r = normalizeRadio(raw);
-  _radioCache = r;
-  _radioCachePath = file;
-  return Object.assign({}, r);
+function clampVolume(v, def = 100) {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(200, Math.round(v))) : def;
 }
+function cleanRadioDevice(value) {
+  const v = String(value ?? '').trim();
+  return /^(?:[0-9]{1,5}|lb-(?:in|out))$/.test(v) ? v : '';
+}
+function validPttKey(value) {
+  // 只允许不带修饰键的 KeyboardEvent.code。排除系统操作、菜单导航及刷新键。
+  return typeof value === 'string' && /^(?:CapsLock|Space|Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal)|F(?:[1-4]|[6-9]|10|1[3-9]|2[0-4])|Backquote|Bracket(?:Left|Right)|Backslash|Semicolon|Quote|Comma|Period|Slash|Minus|Equal|Insert|Home|End|PageUp|PageDown|ScrollLock|Pause|Control(?:Left|Right)|Alt(?:Left|Right)|Shift(?:Left|Right))$/.test(value);
+}
+function normalizeRadio(raw = {}) {
+  if (!raw || typeof raw !== 'object') raw = {};
+  return {
+    schema:2,
+    mode:RADIO_MODES.includes(raw.mode) ? raw.mode : 'off',
+    micOn:raw.micOn !== false, speakerOn:raw.speakerOn !== false,
+    micVolume:clampVolume(raw.micVolume), speakerVolume:clampVolume(raw.speakerVolume),
+    micDevice:cleanRadioDevice(raw.micDevice), speakerDevice:cleanRadioDevice(raw.speakerDevice),
+    micDeviceLabel:cleanText(raw.micDeviceLabel,120), speakerDeviceLabel:cleanText(raw.speakerDeviceLabel,120),
+    strategy:STRATEGIES.includes(raw.strategy) ? raw.strategy : 'auto',
+    remembered:['desktop','phone'].includes(raw.remembered) ? raw.remembered : '',
+    rememberedPhone:typeof raw.rememberedPhone === 'string' && /^[a-f0-9]{64}$/.test(raw.rememberedPhone) ? raw.rememberedPhone : '',
+    pttKey:validPttKey(raw.pttKey) ? raw.pttKey : 'CapsLock',
+  };
+}
+function defaultRadio() { return normalizeRadio(); }
 
-function saveRadio(radio) {
-  const file = radioFile();
-  const clean = normalizeRadio(radio);
-  ensureStateDir();
+// 原子替换。写盘失败不得更新缓存或退化为直接覆盖原文件。
+function writeAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), {recursive:true,mode:0o700});
+  const tmp = file + '.' + randomHex(8) + '.tmp';
+  let fd;
   try {
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, file);
-  } catch (_) {
-    try { fs.writeFileSync(file, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 }); } catch (_) {}
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify(value,null,2)+'\n', 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp,file);
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
   }
-  _radioCache = clean;
-  _radioCachePath = file;
-  return Object.assign({}, clean);
 }
-
-function resetRadioCache() {
-  _radioCache = null;
-  _radioCachePath = '';
+function createStore(dir = stateDir(), writer = writeAtomic) {
+  const root = path.resolve(dir);
+  const warnings = new Set();
+  const cache = new Map();
+  const damaged = new Set();
+  const file = name => path.join(root,name);
+  function load(name, normalize) {
+    if (cache.has(name)) return {...cache.get(name)};
+    let raw = {}, fresh = false;
+    try {
+      raw = JSON.parse(fs.readFileSync(file(name),'utf8').replace(/^\uFEFF/,''));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid');
+    } catch (err) {
+      fresh = err.code === 'ENOENT';
+      raw = {};
+      if (!fresh) {
+        damaged.add(name);
+        warnings.add('小队配置无法读取，已保留原文件，请确认设置后保存');
+        if (name === IDENTITY_NAME) raw.shareIncome = false;
+      }
+    }
+    if (name === RADIO_NAME && raw.pttKey !== undefined && !validPttKey(raw.pttKey)) warnings.add('原按住说话快捷键无效，已恢复 CapsLock');
+    const clean = normalize(raw);
+    cache.set(name,clean);
+    if (name === IDENTITY_NAME && !damaged.has(name) &&
+      (fresh || raw.memberId !== clean.memberId || raw.hostId !== clean.hostId || raw.resumeKey !== clean.resumeKey)) {
+      try { writer(file(name),clean); } catch { warnings.add('小队身份暂时无法保存'); }
+    }
+    return {...clean};
+  }
+  function save(name, normalize, value) {
+    const clean = normalize(value);
+    if (damaged.has(name)) {
+      fs.copyFileSync(file(name),file(name)+'.invalid-'+randomHex(8),fs.constants.COPYFILE_EXCL);
+    }
+    writer(file(name),clean);
+    cache.set(name,clean);
+    damaged.delete(name);
+    return {...clean};
+  }
+  return {
+    loadIdentity:()=>load(IDENTITY_NAME,normalizeIdentity),
+    saveIdentity:v=>save(IDENTITY_NAME,normalizeIdentity,v),
+    updateIdentity:patch=>save(IDENTITY_NAME,normalizeIdentity,{...load(IDENTITY_NAME,normalizeIdentity),...patch}),
+    loadRadio:()=>load(RADIO_NAME,normalizeRadio),
+    saveRadio:v=>save(RADIO_NAME,normalizeRadio,v),
+    warnings:()=>Array.from(warnings),
+  };
 }
-
+let shared, sharedDir;
+function defaultStore() {
+  if (!shared || sharedDir !== stateDir()) { sharedDir = stateDir(); shared = createStore(sharedDir); }
+  return shared;
+}
+function resetIdentityCache() { shared = null; }
 module.exports = {
-  stateDir,
-  statePath,
-  ensureStateDir,
-  cleanText,
-  randomHex,
-  genHostId,
-  genMemberId,
-  genNonce,
-  genRoomId,
-  genCode,
-  isValidId,
-  cleanRelay,
-  loadIdentity,
-  saveIdentity,
-  updateIdentity,
-  resetIdentityCache,
-  IDENTITY_NAME,
-  RADIO_NAME,
-  RADIO_MODES,
-  clampVolume,
-  cleanRadioDevice,
-  defaultRadio,
-  normalizeRadio,
-  loadRadio,
-  saveRadio,
-  resetRadioCache,
+  stateDir,statePath,resumeProof,ensureStateDir,cleanText,randomHex,genHostId,genMemberId,genNonce,genRoomId,genCode,
+  isValidId,cleanRelay,clampVolume,cleanRadioDevice,defaultRadio,normalizeRadio,validPttKey,
+  createStore,writeAtomic,IDENTITY_NAME,RADIO_NAME,RADIO_MODES,STRATEGIES,
+  loadIdentity:()=>defaultStore().loadIdentity(),saveIdentity:x=>defaultStore().saveIdentity(x),
+  updateIdentity:x=>defaultStore().updateIdentity(x),loadRadio:()=>defaultStore().loadRadio(),saveRadio:x=>defaultStore().saveRadio(x),
+  resetIdentityCache,resetRadioCache:resetIdentityCache,
 };

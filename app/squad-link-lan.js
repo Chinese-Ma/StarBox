@@ -1,272 +1,248 @@
 'use strict';
-/*
- * StarBox 17.0.6Beta 小队 · 成员侧 LAN HTTP 链路
- * ---------------------------------------------------------------------------
- * 成员桥接 → 房主桥接（:8787）：
- *   POST /api/squad/remote/hello   （3s 超时；错误码 bad_code / unreachable / room_full / rate_limited）
- *   POST /api/squad/remote/summary （2Hz 摘要上报）
- *   GET  /api/squad/remote/events  （SSE：event: room / squad_event / : ping；断线自动重连并重新 hello）
- *   POST /api/squad/remote/leave
- */
-const http = require('http');
+// Beta LAN HTTP + SSE。配对凭据从不进入远程路径。小队码、会话凭据和业务消息留在加密载荷内。
+// 每次 hello 使用新密钥，只有成功准入才签发单次事件流票据。SSE 的 URL 不含凭据。
+const http = require('node:http');
+const {performance} = require('node:perf_hooks');
+const S = require('./squad-state');
+const C = require('./squad-crypto');
+const P = require('./squad-protocol');
+const {CounterWindow} = require('./squad-udp');
 
-function codedError(code, message) {
-  const e = new Error(message || code);
-  e.code = code;
-  return e;
+function codedError(code, hint) {
+  const result = P.fail(code,hint);
+  return Object.assign(new Error(result.hint),{code,hint:result.hint});
 }
-
-function postJson(host, port, path, bodyObj, timeoutMs, agent) {
-  return new Promise((resolve, reject) => {
-    const payload = Buffer.from(JSON.stringify(bodyObj || {}), 'utf8');
-    const req = http.request({
-      host, port, path, method: 'POST', agent: agent || false,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': payload.length,
-        'Accept': 'application/json',
-      },
-    }, (res) => {
+function postJson(host,port,path,data,timeout = 3000,agent) {
+  return new Promise((resolve,reject)=>{
+    const buf = Buffer.from(JSON.stringify(data));
+    const req = http.request({host,port,path,agent:agent || false,method:'POST',
+      headers:{'Content-Type':'application/json','Content-Length':buf.length,'Accept':'application/json'}},res=>{
       const chunks = [];
       let size = 0;
-      res.on('data', (c) => { size += c.length; if (size <= 65536) chunks.push(c); });
-      res.on('end', () => {
-        let j = {};
-        try { j = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch (_) { j = {}; }
-        resolve({ status: res.statusCode || 0, body: j });
+      res.on('data',chunk=>{
+        size += chunk.length;
+        if (size > 131072) { req.destroy(); reject(codedError('bad_request')); return; }
+        chunks.push(chunk);
+      });
+      res.on('error',()=>reject(codedError('unreachable')));
+      res.on('end',()=>{
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { body = null; }
+        resolve({status:res.statusCode || 0,body});
       });
     });
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      try { req.destroy(); } catch (_) {}
-      reject(codedError('unreachable', 'connection timeout'));
-    }, timeoutMs || 3000);
-    req.on('error', (err) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      reject(codedError('unreachable', err.message || 'network error'));
-    });
-    req.on('close', () => { if (!done) clearTimeout(timer); });
-    req.end(payload);
+    const timeoutId = setTimeout(()=>{ req.destroy(); reject(codedError('unreachable')); },timeout);
+    req.on('error',()=>reject(codedError('unreachable')));
+    req.on('close',()=>clearTimeout(timeoutId));
+    req.end(buf);
   });
 }
-
-function mapHttpError(status, body) {
-  const err = String((body && (body.error || body.hint)) || '');
-  if (status === 403) return codedError('bad_code', err || 'bad squad code');
-  if (status === 429) return codedError('rate_limited', 'too many attempts, try again later');
-  if (status === 409) return codedError(err === 'room_full' ? 'room_full' : 'room_full', 'room is full');
-  if (status === 400) return codedError('bad_request', err || 'bad request');
-  return codedError('unreachable', err || ('http ' + status));
+function checkHttp(result) {
+  if (result?.status === 200 && result.body?.ok === true) return result.body;
+  const error = result?.body?.error;
+  if (Object.hasOwn(P.HINT,error)) throw codedError(error);
+  if ([404,405,426].includes(result?.status)) throw codedError('upgrade_required');
+  throw codedError('unreachable');
+}
+class LanChannel {
+  constructor(key,pub,roomId,epoch,ours,other,host) {
+    this.ours = ours;
+    this.other = other;
+    this.roomId = roomId;
+    this.epoch = epoch;
+    this.tx = C.deriveSessionKey(key,pub,epoch,host ? 'downlink':'uplink');
+    this.rx = C.deriveSessionKey(key,pub,epoch,host ? 'uplink':'downlink');
+    this.counter = 0;
+    this.window = new CounterWindow();
+    this.ticket = '';
+    this.events = null;
+  }
+  wrap(data) {
+    const packed = C.packMessages(this.tx,this.roomId,this.ours,this.counter,data);
+    this.counter = packed.nextCounter;
+    return packed.packets;
+  }
+  read(list) {
+    if (!Array.isArray(list) || !list.length || list.length > C.MAX_FRAGMENTS) return null;
+    let result;
+    const reassembler = new C.FragReassembler();
+    for (const packet of list) {
+      if (packet?.from !== this.other || packet?.room !== this.roomId || C.wireSize(packet) > C.MAX_DATAGRAM) return null;
+      const part = C.unpackPacket(this.rx,packet);
+      if (!part || !this.window.check(packet.n) || result) return null;
+      result = reassembler.push(part);
+    }
+    return result || null;
+  }
+  push(event,payload) {
+    const res = this.events;
+    if (!res || res.destroyed || res.writableEnded) return false;
+    if (res.writableLength > 512*1024) { this.close(); return false; }
+    try {
+      res.write('event: '+event+'\ndata: '+JSON.stringify(this.wrap(payload))+'\n\n');
+      return true;
+    } catch { this.close(); return false; }
+  }
+  open(req,res) {
+    this.close();
+    this.events = res;
+    this.ticket = '';
+    res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store','Connection':'keep-alive','X-Accel-Buffering':'no'});
+    res.write(': ready\n\n');
+    res.on('close',()=>{ if (this.events === res) this.events = null; });
+    res.on('error',()=>{ if (this.events === res) this.events = null; });
+  }
+  close() {
+    const res = this.events;
+    this.events = null;
+    try { res?.end(); } catch {}
+  }
 }
 
 class LanLink {
-  constructor(opts = {}) {
-    const hp = opts.hostPort || {};
-    this.host = hp.host;
-    this.port = hp.port;
-    this.code = String(opts.code || '');
-    this.roomId = String(opts.roomId || '');
-    this.memberId = String(opts.memberId || '');
-    this.name = String(opts.name || '');
-    this.version = String(opts.version || '');
-    this.log = opts.log || (() => {});
-    this.onRoom = opts.onRoom || null;
-    this.onEvent = opts.onEvent || null;
-    this.onKicked = opts.onKicked || null;
-    this.onDisbanded = opts.onDisbanded || null;
-    this.onFatal = opts.onFatal || null;
-    this.onReconnected = opts.onReconnected || null;
-    this.onAudio = opts.onAudio || null;   // v2 对讲机：房主 SSE 转发的音频帧 {v,roomId,from,seq,ts,pcm}
-    this._audioAgent = null;
+  constructor(opts) {
+    this.opts = opts;
+    this.host = opts.hostPort.host;
+    this.port = opts.hostPort.port;
+    this.memberId = opts.memberId;
+    this.roomId = opts.roomId || '';
+    this.epoch = opts.epoch || '';
+    this.hostId = opts.hostId || '';
+    this.pk = opts.hostPubB64 || '';
+    this.channel = null;
     this.active = false;
     this.closed = false;
-    this.sseReq = null;
-    this.sseRes = null;
-    this.reconnectTimer = null;
-    this.lastDataAt = 0;
-    this.helloCount = 0;
-    this.hostId = '';
+    this.agent = new http.Agent({keepAlive:true,maxSockets:6,maxFreeSockets:4});
+    this.lastRoomAt = 0;
+    this.events = null;
+    this.failures = 0;
+    this.inflight = 0;
+    this.timer = null;
+    this.stats = {reconnects:0,errors:0,dropped:0};
   }
-
-  async hello(timeoutMs = 3000) {
-    const body = {
-      v: 1, roomId: this.roomId || '', code: this.code,
-      memberId: this.memberId, name: this.name, version: this.version,
-      nonce: require('crypto').randomBytes(8).toString('hex'),
-    };
-    let r;
-    try {
-      r = await postJson(this.host, this.port, '/api/squad/remote/hello', body, timeoutMs);
-    } catch (e) {
-      throw codedError(e.code || 'unreachable', e.message);
+  async post(route,body,timeout) {
+    const reply = await postJson(this.host,this.port,'/api/squad/remote/'+route,body,timeout,this.agent);
+    if (route === 'describe' && reply?.status === 404 && reply?.body?.error !== 'not_host') throw codedError('upgrade_required');
+    return checkHttp(reply);
+  }
+  async hello(timeout = 2500) {
+    if (!this.pk) {
+      const remote = await this.post('describe',P.header(''),timeout);
+      if (!P.compatible(remote) || !S.isValidId(remote.hostId,'host') ||
+          !/^[0-9a-f]{24}$/.test(remote.epoch) || !/^SQ-[A-Z0-9]{4}$/.test(remote.roomId) ||
+          typeof remote.pk !== 'string' || remote.pk.length !== 43) throw codedError('upgrade_required');
+      this.epoch = remote.epoch;
+      this.pk = remote.pk;
+      this.hostId = remote.hostId;
+      this.roomId = remote.roomId;
     }
-    if (r.status !== 200 || !r.body || r.body.ok !== true) throw mapHttpError(r.status, r.body);
-    if (!r.body.room || !r.body.room.roomId) throw codedError('bad_request', 'missing room in hello response');
-    this.hostId = String(r.body.hostId || '');
-    this.roomId = String(r.body.room.roomId || this.roomId);
-    this.helloCount += 1;
-    return r.body;
+    if (this.closed) throw codedError('closed');
+    const key = C.generateKeyPair();
+    const channel = new LanChannel(key.privRaw,C.b64uDecode(this.pk),this.roomId,this.epoch,this.memberId,this.hostId,false);
+    const info = {...P.header(this.epoch),code:this.opts.code,name:this.opts.name,proof:this.opts.resumeProof?.(this.epoch) || this.opts.proof,
+      memberId:this.memberId,ts:Date.now()};
+    const reply = await this.post('hello',{...P.header(this.epoch),memberId:this.memberId,pk:C.b64u(key.pubRaw),
+      packets:channel.wrap(info)},timeout);
+    const data = channel.read(reply.packets);
+    if (!P.sameEpoch(data,this.epoch) || !P.sameEpoch(data.room,this.epoch) || data.room.roomId !== this.roomId ||
+        data.room.hostId !== this.hostId || !P.tokenValid(data.session) || !P.tokenValid(data.ticket)) throw codedError('upgrade_required');
+    if (this.closed) throw codedError('closed');
+    this.session = data.session;
+    this.ticket = data.ticket;
+    this.channel = channel;
+    return data;
   }
-
   startEvents() {
+    if (this.closed || !this.channel) return;
     this.active = true;
-    this._openSse();
-  }
-
-  _openSse() {
-    if (!this.active || this.closed) return;
-    const q = `roomId=${encodeURIComponent(this.roomId)}&memberId=${encodeURIComponent(this.memberId)}&code=${encodeURIComponent(this.code)}`;
-    let settled = false;
-    const req = http.request({
-      host: this.host, port: this.port, path: '/api/squad/remote/events?' + q, method: 'GET', agent: false,
-      headers: { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' },
-    }, (res) => {
-      if (res.statusCode !== 200) {
-        res.resume();
-        this._onSseClosed(res.statusCode);
-        return;
-      }
-      settled = true;
-      this.sseRes = res;
-      this.lastDataAt = Date.now();
+    this.lastRoomAt = performance.now();
+    const channel = this.channel;
+    const req = http.request({host:this.host,port:this.port,path:'/api/squad/remote/events',agent:false,method:'GET',
+      headers:{'X-Squad-Member':this.memberId,'X-Squad-Ticket':this.ticket,'X-Squad-Epoch':this.epoch,
+        'Accept':'text/event-stream','Cache-Control':'no-store'}},res=>{
+      if (res.statusCode !== 200 || this.events !== req) { res.resume(); this.reconnect(req); return; }
       let buf = '';
       res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        this.lastDataAt = Date.now();
+      res.on('data',chunk=>{
+        if (this.events !== req || this.closed) return;
         buf += chunk;
-        if (buf.length > 512 * 1024) buf = buf.slice(-32768);
+        if (buf.length > 512*1024) { this.reconnect(req); return; }
         let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          this._onSseBlock(block);
+        while ((idx=buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0,idx);
+          buf = buf.slice(idx+2);
+          const match = /^event: (\w+)\ndata: (.+)$/.exec(block);
+          if (!match) continue;
+          try {
+            const data = channel.read(JSON.parse(match[2]));
+            if (!P.sameEpoch(data,this.epoch)) continue;
+            if (match[1] === 'room') {
+              if (this.opts.onRoom(data,'lan') !== false) this.lastRoomAt = performance.now();
+            } else if (match[1] === 'audio') this.opts.onAudio?.(data);
+            else if (match[1] === 'squad_event') this.opts.onEvent?.(data);
+          } catch { this.stats.errors++; }
         }
       });
-      res.on('end', () => this._onSseClosed(0));
-      res.on('error', () => this._onSseClosed(0));
-      res.on('close', () => this._onSseClosed(0));
+      res.on('error',()=>this.reconnect(req));
+      res.on('close',()=>this.reconnect(req));
     });
-    this.sseReq = req;
-    req.on('error', () => { if (!settled) this._onSseClosed(0); });
-    req.setTimeout(0);
+    this.events = req;
+    req.on('error',()=>this.reconnect(req));
+    req.setTimeout(P.STALE_MS+500,()=>this.reconnect(req));
     req.end();
   }
-
-  _onSseBlock(block) {
-    let event = 'message';
-    const dataLines = [];
-    for (const rawLine of block.split('\n')) {
-      const line = rawLine.replace(/\r$/, '');
-      if (!line || line.startsWith(':')) continue;
-      if (line.startsWith('event:')) event = line.slice(6).trim();
-      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-    }
-    if (!dataLines.length) return;
-    let data;
-    try { data = JSON.parse(dataLines.join('\n')); } catch (_) { return; }
-    if (event === 'room') {
-      if (this.onRoom && data && data.roomId) this.onRoom(data);
-    } else if (event === 'audio') {
-      // 音频帧不打印日志、不落盘：直接交给上层决定是否播放
-      if (this.onAudio && data && typeof data.pcm === 'string') this.onAudio(data);
-    } else if (event === 'squad_event') {
-      if (!data || typeof data !== 'object') return;
-      if (data.type === 'member.kicked' && data.memberId === this.memberId) {
-        if (this.onKicked) this.onKicked(data);
-        return;
-      }
-      if (data.type === 'room.disbanded') {
-        if (this.onDisbanded) this.onDisbanded(data);
-        return;
-      }
-      if (this.onEvent) this.onEvent(data);
-    }
-  }
-
-  _onSseClosed(status) {
-    if (this.sseRes) { try { this.sseRes.destroy(); } catch (_) {} this.sseRes = null; }
-    if (this.sseReq) { try { this.sseReq.destroy(); } catch (_) {} this.sseReq = null; }
-    if (!this.active || this.closed) return;
-    if (status === 403) {
-      // 房主已不认识本成员（房间解散 / 重启 / 被踢）：交给上层退出房间
-      this.active = false;
-      if (this.onFatal) this.onFatal('bad_code', '房主不再接受本成员（房间可能已解散或小队码已更换）');
-      return;
-    }
-    this._scheduleReconnect();
-  }
-
-  _scheduleReconnect() {
-    if (this.reconnectTimer || !this.active || this.closed) return;
-    this.reconnectTimer = setTimeout(async () => {
-      this.reconnectTimer = null;
-      if (!this.active || this.closed) return;
+  reconnect(req) {
+    if (this.closed || this.events !== req || !this.active) return;
+    this.events = null;
+    this.active = false;
+    req.destroy();
+    this.opts.onStale?.();
+    const retry = async ()=>{
+      if (this.closed) return;
       try {
-        await this.hello(3000);
-        if (this.onReconnected) this.onReconnected();
-        this._openSse();
-      } catch (e) {
-        if (e.code === 'bad_code' || e.code === 'room_full') {
-          this.active = false;
-          if (this.onFatal) this.onFatal(e.code, e.message);
+        const data = await this.hello(2000);
+        if (this.closed) return;
+        this.stats.reconnects++;
+        this.opts.onRoom(data.room,'lan');
+        this.startEvents();
+      } catch (err) {
+        if (this.closed) return;
+        if (['kicked','bad_code','room_full','upgrade_required','stale_room','not_host'].includes(err.code)) {
+          this.opts.onFatal?.(err.code,err.hint);
           return;
         }
-        this._scheduleReconnect();
+        this.timer = setTimeout(retry,850);
       }
-    }, 900);
+    };
+    this.timer = setTimeout(retry,450);
   }
-
-  async sendSummary(payload, timeoutMs = 2500) {
-    const body = Object.assign({ code: this.code, roomId: this.roomId, memberId: this.memberId }, payload || {});
-    const r = await postJson(this.host, this.port, '/api/squad/remote/summary', body, timeoutMs);
-    if (r.status === 200 && r.body && r.body.ok === true) return { ok: true };
-    const e = mapHttpError(r.status, r.body);
-    return { ok: false, error: e.code, message: e.message };
-  }
-
-  /** v2 对讲机：成员 → 房主 POST 一帧音频（50 帧/秒，用 keep-alive 复用连接降低开销）。 */
-  async sendAudio(payload, timeoutMs = 1500) {
-    if (!this.active || this.closed) return { ok: false, error: 'closed' };
-    if (!this._audioAgent) this._audioAgent = new http.Agent({ keepAlive: true, maxSockets: 1, keepAliveMsecs: 10000 });
-    const body = Object.assign({ code: this.code, roomId: this.roomId, memberId: this.memberId }, payload || {});
+  async message(route,data,timeout = 1800) {
+    if (!this.channel || this.closed || !this.active) return P.fail('offline');
+    if (route === 'audio' && this.inflight >= 32) { this.stats.dropped++; return P.fail('busy'); }
+    this.inflight++;
     try {
-      const r = await postJson(this.host, this.port, '/api/squad/remote/audio', body, timeoutMs, this._audioAgent);
-      if (r.status === 200 && r.body && r.body.ok === true) return { ok: true };
-      const e = mapHttpError(r.status, r.body);
-      return { ok: false, error: e.code, message: e.message };
+      const channel = this.channel;
+      const res = await this.post(route,{v:P.V,epoch:this.epoch,memberId:this.memberId,
+        packets:channel.wrap({...data,session:this.session,memberId:this.memberId,v:P.V,epoch:this.epoch})},timeout);
+      const body = channel.read(res.packets);
+      return P.sameEpoch(body,this.epoch) ? body : P.fail('bad_request');
     } catch (e) {
-      return { ok: false, error: e.code || 'unreachable', message: e.message };
-    }
+      this.stats.errors++;
+      return P.fail(e.code || 'unreachable');
+    } finally { this.inflight--; }
   }
-
-  _closeAudioAgent() {
-    if (this._audioAgent) { try { this._audioAgent.destroy(); } catch (_) {} this._audioAgent = null; }
-  }
-
-  async leave() {
-    this.active = false;
-    this.closed = true;
-    this._closeAudioAgent();
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-    if (this.sseRes) { try { this.sseRes.destroy(); } catch (_) {} this.sseRes = null; }
-    if (this.sseReq) { try { this.sseReq.destroy(); } catch (_) {} this.sseReq = null; }
-    try {
-      await postJson(this.host, this.port, '/api/squad/remote/leave', { roomId: this.roomId, memberId: this.memberId, code: this.code }, 1200);
-    } catch (_) {}
-  }
-
+  sendSummary(data) { return this.message('summary',data); }
+  sendAudio(data) { return this.message('audio',data,1000); }
+  sendCommand(command) { return this.message('command',{command}); }
+  async leave() { await this.message('leave',{},1400); this.close(); }
   close() {
-    this.active = false;
     this.closed = true;
-    this._closeAudioAgent();
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-    if (this.sseRes) { try { this.sseRes.destroy(); } catch (_) {} this.sseRes = null; }
-    if (this.sseReq) { try { this.sseReq.destroy(); } catch (_) {} this.sseReq = null; }
+    this.active = false;
+    clearTimeout(this.timer);
+    this.events?.destroy();
+    this.events = null;
+    this.agent.destroy();
   }
 }
+module.exports = {LanLink,LanChannel,postJson,codedError};
 
-module.exports = { LanLink, postJson };
